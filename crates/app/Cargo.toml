@@ -4,6 +4,19 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+portable-windows = ["winfinder-preview/static-pdfium"]
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+fontdue = "0.9"
+lopdf = { version = "0.38", default-features = false }
+
 [[bin]]
 name = "winFinder"
 path = "src/main.rs"
@@ -12,6 +25,8 @@ path = "src/main.rs"
 winfinder-core = { path = "../core" }
 winfinder-preview = { path = "../preview" }
 winfinder-shell = { path = "../shell" }
+winfinder-search = { path = "../search" }
+arboard = { version = "3.7", default-features = false }
 eframe = { version = "0.37", default-features = false, features = [
     "glow",
     "wgpu",
@@ -29,13 +44,31 @@ rodio = { version = "0.23", default-features = false, features = [
 ] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 open.workspace = true
+image.workspace = true
+encoding_rs.workspace = true
 raw-window-handle = "0.6"
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd"] }
+tempfile = "3"
+zip = { version = "6", default-features = false, features = ["bzip2", "deflate", "deflate64", "zstd"] }
 
 [target.'cfg(windows)'.dependencies]
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+crc32fast = "1"
+getrandom = "0.3"
+hound = "3.5"
+reed-solomon = "0.2.1"
+reed-solomon-erasure = "6"
+rustfft = "6"
+zeroize = "1"
+rfd = { version = "0.17", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

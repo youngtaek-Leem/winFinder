@@ -30,32 +30,34 @@ impl ViewMode {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ColumnWidths {
     pub name: f32,
+    pub status: f32,
     pub size: f32,
     pub modified: f32,
     pub kind: f32,
 }
 
 impl ColumnWidths {
-    pub fn normalized(mut self) -> Self {
-        let values = [self.name, self.size, self.modified, self.kind];
-        let sum: f32 = values.iter().sum();
-        if !sum.is_finite() || sum <= 0.0 {
-            return Self::default();
+    pub const DEFAULT_STATUS_WIDTH: f32 = 52.0;
+
+    pub fn normalized(self) -> Self {
+        let defaults = Self::default();
+        let valid_width = |width: f32, fallback, min, max| {
+            if width.is_finite() {
+                width.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            name: valid_width(self.name, defaults.name, 0.05, 0.95),
+            status: valid_width(self.status, defaults.status, 24.0, 8192.0),
+            size: valid_width(self.size, defaults.size, 0.05, 0.95),
+            modified: valid_width(self.modified, defaults.modified, 0.05, 0.95),
+            kind: valid_width(self.kind, defaults.kind, 0.05, 0.95),
         }
-        self.name = (self.name / sum).clamp(0.20, 0.70);
-        self.size = (self.size / sum).clamp(0.08, 0.30);
-        self.modified = (self.modified / sum).clamp(0.10, 0.40);
-        self.kind = (self.kind / sum).clamp(0.06, 0.30);
-        let total = self.name + self.size + self.modified + self.kind;
-        if total > 0.0 {
-            self.name /= total;
-            self.size /= total;
-            self.modified /= total;
-            self.kind /= total;
-        }
-        self
     }
 
     pub fn name_right(&self, width: f32) -> f32 {
@@ -79,6 +81,7 @@ impl Default for ColumnWidths {
     fn default() -> Self {
         Self {
             name: 0.50,
+            status: Self::DEFAULT_STATUS_WIDTH,
             size: 0.16,
             modified: 0.23,
             kind: 0.11,
@@ -91,15 +94,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn column_widths_normalize() {
-        let columns = ColumnWidths {
-            name: 2.0,
-            size: 1.0,
-            modified: 1.0,
-            kind: 1.0,
-        }
-        .normalized();
-        let total = columns.name + columns.size + columns.modified + columns.kind;
-        assert!((total - 1.0).abs() < 0.001);
+    fn saved_column_widths_keep_independent_values_and_default_missing_status() {
+        let columns: ColumnWidths =
+            serde_json::from_str(r#"{"name":0.5,"size":0.2,"modified":0.35,"kind":0.25}"#).unwrap();
+        let columns = columns.normalized();
+        assert_eq!(columns.status, ColumnWidths::DEFAULT_STATUS_WIDTH);
+        assert_eq!(columns.name, 0.5);
+        assert_eq!(columns.modified, 0.35);
+        assert_eq!(columns.kind, 0.25);
     }
 }

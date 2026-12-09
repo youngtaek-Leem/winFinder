@@ -1,0 +1,36 @@
+[package]
+name = "winfinder-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+winfinder-core = { path = "../core" }
+calamine = "0.32"
+chardetng.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+compressed-rtf = "1"
+crossbeam-channel = "0.5"
+encoding_rs.workspace = true
+fs4 = "0.13"
+html2text = "0.16"
+lindera = "5"
+lindera-tantivy = { version = "5.0.1", features = ["embed-ko-dic"] }
+lopdf = { version = "0.38", default-features = false }
+memchr = "2"
+memmap2 = "0.9"
+notify = "8"
+outlook-pst = "1.2"
+quick-xml = "0.39"
+rayon = "1"
+regex = "1"
+rkyv = "0.8"
+rtf-parser-tt = "0.6"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json.workspace = true
+tantivy = "0.26"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+pst-fixture = { package = "outlook-pst-rw", version = "1.2.14" }
+tempfile = "3"

@@ -1,12 +1,26 @@
 use crate::entry::Entry;
+#[cfg(windows)]
+use crate::entry::OneDriveStatus;
 use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(not(windows))]
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
+    list_dir_impl(path, false)
+}
+
+pub fn list_search_dir(path: &Path) -> io::Result<Vec<Entry>> {
+    list_dir_impl(path, true)
+}
+
+#[cfg(not(windows))]
+fn list_dir_impl(path: &Path, skip_links: bool) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in std::fs::read_dir(path)? {
         let item = item?;
+        if skip_links && item.file_type()?.is_symlink() {
+            continue;
+        }
         let metadata = match item.metadata() {
             Ok(metadata) => metadata,
             Err(_) => continue,
@@ -29,6 +43,7 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
             attributes: 0,
             hidden: name.starts_with('.'),
             extension,
+            one_drive: None,
         });
     }
     Ok(entries)
@@ -36,7 +51,12 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
 
 #[cfg(windows)]
 pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
-    use std::os::windows::ffi::OsStrExt;
+    list_dir_impl(path, false)
+}
+
+#[cfg(windows)]
+fn list_dir_impl(path: &Path, skip_links: bool) -> io::Result<Vec<Entry>> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
         FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic, FindExSearchNameMatch,
@@ -44,7 +64,7 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     };
     use windows::core::PCWSTR;
 
-    let search = path.join("*");
+    let search = io_path(&path.join("*"));
     let wide: Vec<u16> = search
         .as_os_str()
         .encode_wide()
@@ -65,14 +85,19 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
         Ok(handle) => handle,
         Err(err) => {
             let code = err.code().0 & 0xFFFF;
-            if code == 2 || code == 3 {
+            if code == 2 && path.is_dir() {
                 return Ok(Vec::new());
             }
-            return Err(io::Error::other(err.to_string()));
+            return Err(io::Error::from_raw_os_error(code));
         }
     };
 
     let mut entries = Vec::new();
+    let one_drive_roots: Vec<PathBuf> = ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
     loop {
         let name_len = data
             .cFileName
@@ -80,11 +105,17 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
             .position(|&c| c == 0)
             .unwrap_or(data.cFileName.len());
         let name = String::from_utf16_lossy(&data.cFileName[..name_len]);
-        if !name.is_empty() && name != "." && name != ".." {
+        let is_link = data.dwFileAttributes & 0x400 != 0 && data.dwReserved0 & 0x2000_0000 != 0;
+        if !name.is_empty() && name != "." && name != ".." && !(skip_links && is_link) {
             let attrs = data.dwFileAttributes;
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
-            let item_path = path.join(&name);
+            let item_path = path.join(std::ffi::OsString::from_wide(&data.cFileName[..name_len]));
+            let one_drive = if is_in_one_drive(&item_path, &one_drive_roots) {
+                Some(one_drive_status(attrs, data.dwReserved0))
+            } else {
+                None
+            };
             let extension = item_path
                 .extension()
                 .and_then(|ext| ext.to_str())
@@ -105,6 +136,7 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
                 attributes: attrs,
                 hidden,
                 extension,
+                one_drive,
             });
         }
 
@@ -116,7 +148,7 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
                     unsafe {
                         let _ = FindClose(handle);
                     }
-                    return Err(io::Error::other(err.to_string()));
+                    return Err(io::Error::from_raw_os_error(code));
                 }
             }
         }
@@ -128,6 +160,73 @@ pub fn list_dir(path: &Path) -> io::Result<Vec<Entry>> {
     }
 
     Ok(entries)
+}
+
+pub fn io_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        if path.as_os_str().len() >= 240 && path.is_absolute() {
+            let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+            if wide.starts_with(&[92, 92, 63, 92]) {
+                return path.to_owned();
+            }
+            let (prefix, tail) = if wide.starts_with(&[92, 92]) {
+                (r"\\?\UNC\", &wide[2..])
+            } else {
+                (r"\\?\", &wide[..])
+            };
+            let extended: Vec<_> = prefix.encode_utf16().chain(tail.iter().copied()).collect();
+            return PathBuf::from(std::ffi::OsString::from_wide(&extended));
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(windows)]
+fn is_in_one_drive(path: &Path, roots: &[PathBuf]) -> bool {
+    let path = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    roots.iter().any(|root| {
+        let root = root.to_string_lossy().replace('/', "\\").to_lowercase();
+        let root = root.trim_end_matches('\\');
+        path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+#[cfg(windows)]
+fn one_drive_status(attributes: u32, reparse_tag: u32) -> OneDriveStatus {
+    use windows::Win32::Storage::CloudFilters::{
+        CF_PLACEHOLDER_STATE_IN_SYNC, CF_PLACEHOLDER_STATE_INVALID,
+        CF_PLACEHOLDER_STATE_PLACEHOLDER, CfGetPlaceholderStateFromAttributeTag,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_UNPINNED,
+    };
+
+    let placeholder = unsafe { CfGetPlaceholderStateFromAttributeTag(attributes, reparse_tag) };
+    if placeholder != CF_PLACEHOLDER_STATE_INVALID
+        && placeholder.0 & CF_PLACEHOLDER_STATE_PLACEHOLDER.0 != 0
+        && placeholder.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 == 0
+    {
+        return OneDriveStatus::NotInSync;
+    }
+    if attributes & FILE_ATTRIBUTE_PINNED.0 != 0 {
+        return OneDriveStatus::AlwaysAvailable;
+    }
+    if attributes
+        & (FILE_ATTRIBUTE_UNPINNED.0
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+            | FILE_ATTRIBUTE_OFFLINE.0)
+        != 0
+    {
+        return OneDriveStatus::OnlineOnly;
+    }
+    OneDriveStatus::LocallyAvailable
 }
 
 #[cfg(windows)]
@@ -183,6 +282,49 @@ pub fn quick_access() -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn one_drive_paths_respect_case_and_folder_boundaries() {
+        let roots = vec![PathBuf::from(r"C:\Users\Me\OneDrive - Work")];
+        assert!(is_in_one_drive(
+            Path::new(r"c:\users\me\onedrive - work\report.txt"),
+            &roots
+        ));
+        assert!(!is_in_one_drive(
+            Path::new(r"C:\Users\Me\OneDrive - Workplace\report.txt"),
+            &roots
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_drive_attributes_map_to_availability() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_PINNED, FILE_ATTRIBUTE_UNPINNED};
+        assert_eq!(
+            one_drive_status(FILE_ATTRIBUTE_PINNED.0, 0),
+            OneDriveStatus::AlwaysAvailable
+        );
+        assert_eq!(
+            one_drive_status(FILE_ATTRIBUTE_UNPINNED.0, 0),
+            OneDriveStatus::OnlineOnly
+        );
+    }
+
+    #[test]
+    fn nonexistent_directory_is_an_error() {
+        let path = std::env::temp_dir().join(format!("winfinder-missing-{}", std::process::id()));
+        assert!(!path.exists());
+        assert_eq!(list_dir(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn empty_directory_is_not_an_error() {
+        let path = std::env::temp_dir().join(format!("winfinder-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(list_dir(&path).unwrap().is_empty());
+        std::fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn lists_current_directory() {

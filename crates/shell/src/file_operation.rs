@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum FileOperation {
@@ -25,7 +25,35 @@ pub enum FileOperation {
 }
 
 pub fn perform(operation: &FileOperation) -> Result<(), String> {
-    platform::perform(operation)
+    // Keep normal collision prompts for items from other folders, even when a
+    // clipboard contains both local and external items.
+    if let FileOperation::Copy { items, destination } = operation {
+        let (local, other): (Vec<_>, Vec<_>) = items
+            .iter()
+            .cloned()
+            .partition(|item| same_parent(item, destination));
+        for group in [local, other] {
+            if !group.is_empty() {
+                platform::perform(&FileOperation::Copy {
+                    items: group,
+                    destination: destination.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    } else {
+        platform::perform(operation)
+    }
+}
+
+fn same_parent(item: &Path, destination: &Path) -> bool {
+    let Some(parent) = item.parent() else {
+        return false;
+    };
+    match (parent.canonicalize(), destination.canonicalize()) {
+        (Ok(parent), Ok(destination)) => parent == destination,
+        _ => parent == destination,
+    }
 }
 
 #[cfg(not(windows))]
@@ -38,10 +66,14 @@ mod platform {
         match operation {
             FileOperation::Copy { items, destination } => {
                 for item in items {
-                    let target = destination.join(
-                        item.file_name()
-                            .ok_or_else(|| format!("이름이 없는 경로: {}", item.display()))?,
-                    );
+                    let target = if super::same_parent(item, destination) {
+                        duplicate_target(item, destination)?
+                    } else {
+                        destination.join(
+                            item.file_name()
+                                .ok_or_else(|| format!("이름이 없는 경로: {}", item.display()))?,
+                        )
+                    };
                     copy_path(item, &target)?;
                 }
                 Ok(())
@@ -59,11 +91,15 @@ mod platform {
                 }
                 Ok(())
             }
-            FileOperation::Delete { items, .. } => {
-                for item in items {
-                    remove_path(item)?;
+            FileOperation::Delete { items, permanent } => {
+                if *permanent {
+                    for item in items {
+                        remove_path(item)?;
+                    }
+                    Ok(())
+                } else {
+                    trash::delete_all(items).map_err(|err| err.to_string())
                 }
-                Ok(())
             }
             FileOperation::Rename { path, new_name } => {
                 let parent = path
@@ -75,6 +111,34 @@ mod platform {
                 std::fs::create_dir(parent.join(name)).map_err(|err| err.to_string())
             }
         }
+    }
+
+    fn duplicate_target(source: &Path, destination: &Path) -> Result<PathBuf, String> {
+        let name = source
+            .file_name()
+            .ok_or_else(|| format!("이름이 없는 경로: {}", source.display()))?;
+        let (stem, extension) = if source.is_dir() {
+            (name, None)
+        } else {
+            (source.file_stem().unwrap_or(name), source.extension())
+        };
+        for index in 1.. {
+            let mut name = stem.to_os_string();
+            name.push(if index == 1 {
+                " - Copy".to_string()
+            } else {
+                format!(" - Copy ({index})")
+            });
+            if let Some(extension) = extension {
+                name.push(".");
+                name.push(extension);
+            }
+            let target = destination.join(name);
+            if !target.exists() {
+                return Ok(target);
+            }
+        }
+        unreachable!()
     }
 
     fn copy_path(source: &Path, target: &Path) -> Result<(), String> {
@@ -109,9 +173,9 @@ mod platform {
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD,
-        FileOperation as FileOperationClsid, IFileOperation, IFileOperationProgressSink,
-        IShellItem, SHCreateItemFromParsingName,
+        FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING,
+        FOFX_ADDUNDORECORD, FileOperation as FileOperationClsid, IFileOperation,
+        IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
     };
     use windows::core::PCWSTR;
 
@@ -140,6 +204,13 @@ mod platform {
         }
 
         let flags = match operation {
+            FileOperation::Copy { items, destination }
+                if items
+                    .iter()
+                    .all(|item| super::same_parent(item, destination)) =>
+            {
+                FOF_ALLOWUNDO | FOFX_ADDUNDORECORD | FOF_RENAMEONCOLLISION
+            }
             FileOperation::Delete {
                 permanent: true, ..
             } => FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING,
@@ -262,5 +333,60 @@ mod platform {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn copies_files_and_folders_repeatedly_in_same_directory() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = TestDir(
+            std::env::temp_dir().join(format!("winfinder-copy-{}-{unique}", std::process::id())),
+        );
+        std::fs::create_dir(&dir.0).unwrap();
+        let file = dir.0.join("document.txt");
+        let folder = dir.0.join("folder.with.dots");
+        std::fs::write(&file, b"original file").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("nested.txt"), b"nested file").unwrap();
+        let operation = FileOperation::Copy {
+            items: vec![file.clone(), folder.clone()],
+            destination: dir.0.clone(),
+        };
+        assert!(same_parent(&file, &dir.0.join(".")));
+        perform(&operation).unwrap();
+        perform(&operation).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"original file");
+        let entries: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let files: Vec<_> = entries.iter().filter(|path| path.is_file()).collect();
+        let folders: Vec<_> = entries.iter().filter(|path| path.is_dir()).collect();
+        assert_eq!(files.len(), 3);
+        assert_eq!(folders.len(), 3);
+        for path in files {
+            assert_eq!(std::fs::read(path).unwrap(), b"original file");
+            assert_eq!(path.extension().unwrap(), "txt");
+        }
+        for path in folders {
+            assert_eq!(
+                std::fs::read(path.join("nested.txt")).unwrap(),
+                b"nested file"
+            );
+        }
     }
 }

@@ -12,11 +12,11 @@
 
 ## PDFium
 
-- 파일: 릴리스 zip의 `pdfium.dll` (CI에서 다운로드)
+- Windows 배포 빌드에 정적으로 링크
 - 저작권: Copyright 2014 The PDFium Authors
 - 라이선스: BSD 3-Clause
 - 저장소: https://pdfium.googlesource.com/pdfium/
-- 바이너리 배포: https://github.com/bblanchon/pdfium-binaries
+- 정적 아카이브: https://github.com/kognitos/pdfium-static
 
 ```
 Copyright 2014 The PDFium Authors
@@ -47,3 +47,14 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Tesseract, tessdata_fast 및 Leptonica
+
+- Tesseract 5.5.0과 한·영 tessdata_fast 4.1.0 모델은 Apache License 2.0으로 배포됩니다.
+- Leptonica 1.85.0은 BSD 2-Clause 라이선스로 배포됩니다.
+- Windows ZIP의 `licenses` 폴더에 엔진, 모델, PDFium 및 네이티브 라이브러리의 고지가 포함됩니다.
+
+## Lindera ko-dic
+
+- 한국어 검색 사전은 Apache License 2.0의 mecab-ko-dic을 사용합니다.
+- 사전 원본과 저자 정보: https://github.com/lindera/mecab-ko-dic

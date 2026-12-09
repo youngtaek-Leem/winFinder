@@ -18,6 +18,15 @@ pub struct Entry {
     pub attributes: u32,
     pub hidden: bool,
     pub extension: String,
+    pub one_drive: Option<OneDriveStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneDriveStatus {
+    OnlineOnly,
+    LocallyAvailable,
+    AlwaysAvailable,
+    NotInSync,
 }
 
 impl Entry {
@@ -85,7 +94,7 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
     });
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();
     loop {
@@ -143,6 +152,7 @@ mod tests {
             attributes: 0,
             hidden: false,
             extension: String::new(),
+            one_drive: None,
         }
     }
 

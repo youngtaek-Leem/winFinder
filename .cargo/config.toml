@@ -4,4 +4,7 @@ rustflags = [
     "-C", "link-arg=/DELAYLOAD:mfplat.dll",
     "-C", "link-arg=/DELAYLOAD:mfreadwrite.dll",
     "-C", "link-arg=delayimp.lib",
+    # The statically linked PDFium also uses these Win32 SDK imports.
+    "-l", "gdi32",
+    "-l", "user32",
 ]

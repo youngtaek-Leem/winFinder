@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+static-pdfium = ["pdfium-render/static"]
+
 [dependencies]
+aho-corasick = "1"
+itoa = "1"
+memchr = "2"
 image.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
+flate2 = "1"
 pdfium-render.workspace = true
