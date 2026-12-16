@@ -1,8 +1,12 @@
-use crate::{ClipboardFiles, DropEvent};
+use crate::{ClipboardFiles, DropEvent, DropSite};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINTL, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT,
     FORMATETC, IBindCtx, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -14,7 +18,7 @@ use windows::Win32::System::Ole::{
     OleSetClipboard, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{
-    MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS,
+    MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
 use windows::Win32::UI::Shell::{
     BHID_SFObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
@@ -27,23 +31,22 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx, WM_DRAWITEM,
-    WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
 };
 use windows::core::{BOOL as CoreBOOL, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement};
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static OLE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static DROP_TARGET_REGISTERED: AtomicBool = AtomicBool::new(false);
-static DROP_ACCEPTED: AtomicBool = AtomicBool::new(false);
-static DROP_ALLOWED: AtomicU32 = AtomicU32::new(0);
 static CLIPBOARD_CUT: AtomicBool = AtomicBool::new(false);
 static INTERNAL_CLIPBOARD: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
-static DROP_EVENTS: OnceLock<Mutex<Vec<DropEvent>>> = OnceLock::new();
+const FILE_DROP_EFFECTS: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
 
 const SUBCLASS_ID: usize = 0x7766_6e64;
 const ID_CMD_FIRST: u32 = 1;
 const ID_CMD_LAST: u32 = 0x7fff;
 const CFSTR_PREFERREDDROPEFFECT: windows::core::PCWSTR = windows::core::w!("Preferred DropEffect");
+const CFSTR_PERFORMEDDROPEFFECT: windows::core::PCWSTR = windows::core::w!("Performed DropEffect");
 
 pub fn init() -> Result<(), String> {
     unsafe {
@@ -61,8 +64,6 @@ pub fn shutdown() {
             let _ = RevokeDragDrop(hwnd);
         }
     }
-    DROP_ACCEPTED.store(false, Ordering::Release);
-    DROP_ALLOWED.store(0, Ordering::Release);
     if OLE_INITIALIZED.swap(false, Ordering::AcqRel) {
         unsafe {
             OleUninitialize();
@@ -79,37 +80,45 @@ pub(crate) fn window_handle() -> Option<HWND> {
     (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
 }
 
+pub fn monitor_work_area() -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let monitor = unsafe { MonitorFromWindow(window_handle()?, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let rect = info.rcWork;
+    Some([rect.left, rect.top, rect.right, rect.bottom])
+}
+
 fn hwnd() -> Result<HWND, String> {
     window_handle().ok_or_else(|| "창 핸들을 찾을 수 없습니다".to_string())
 }
 
-pub fn register_drop_target() -> Result<(), String> {
+pub fn register_drop_target(
+    find_site: impl Fn(i32, i32) -> Option<DropSite> + 'static,
+    notify: impl Fn(DropEvent) + 'static,
+) -> Result<(), String> {
     if DROP_TARGET_REGISTERED.load(Ordering::Acquire) {
         return Ok(());
     }
     let hwnd = hwnd()?;
-    let target: IDropTarget = DropTarget.into();
+    let target: IDropTarget = DropTarget {
+        find_site: Box::new(find_site),
+        notify: Box::new(notify),
+        session: RefCell::new(None),
+    }
+    .into();
     unsafe {
         RegisterDragDrop(hwnd, &target).map_err(|err| format!("드롭 대상 등록 실패: {err}"))?;
     }
     DROP_TARGET_REGISTERED.store(true, Ordering::Release);
-    std::mem::forget(target);
     Ok(())
-}
-
-pub fn take_drop_events() -> Vec<DropEvent> {
-    let queue = DROP_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
-    queue
-        .lock()
-        .map(|mut events| std::mem::take(&mut *events))
-        .unwrap_or_default()
-}
-
-fn push_drop_event(event: DropEvent) {
-    let queue = DROP_EVENTS.get_or_init(|| Mutex::new(Vec::new()));
-    if let Ok(mut events) = queue.lock() {
-        events.push(event);
-    }
 }
 
 pub fn show_context_menu(
@@ -293,8 +302,9 @@ pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
         return Err("복사할 항목이 없습니다".to_string());
     }
     let data = create_data_object(paths)?;
-    let _ = set_preferred_drop_effect(
+    let _ = set_drop_effect_format(
         &data,
+        CFSTR_PREFERREDDROPEFFECT,
         if cut {
             DROPEFFECT_MOVE.0
         } else {
@@ -315,19 +325,38 @@ pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn clear_clipboard() -> Result<(), String> {
+pub fn clipboard_sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+pub fn clear_clipboard_if_unchanged(sequence: u32) -> Result<bool, String> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+    };
+    if sequence == 0 {
+        return Ok(false);
+    }
     unsafe {
-        OleSetClipboard(None::<&IDataObject>)
-            .map_err(|err| format!("클립보드 지우기 실패: {err}"))?;
+        OpenClipboard(Some(hwnd()?)).map_err(|err| format!("클립보드 열기 실패: {err}"))?;
+        let result = if GetClipboardSequenceNumber() == sequence {
+            EmptyClipboard()
+                .map(|_| true)
+                .map_err(|err| format!("클립보드 지우기 실패: {err}"))
+        } else {
+            Ok(false)
+        };
+        let _ = CloseClipboard();
+        if matches!(result, Ok(true)) {
+            CLIPBOARD_CUT.store(false, Ordering::Release);
+            if let Ok(mut internal) = INTERNAL_CLIPBOARD
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+            {
+                internal.clear();
+            }
+        }
+        result
     }
-    CLIPBOARD_CUT.store(false, Ordering::Release);
-    if let Ok(mut internal) = INTERNAL_CLIPBOARD
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-    {
-        internal.clear();
-    }
-    Ok(())
 }
 
 pub fn clipboard_files() -> Result<Option<ClipboardFiles>, String> {
@@ -492,16 +521,12 @@ pub fn start_drag(paths: &[PathBuf]) -> Result<(), String> {
     let hwnd = hwnd()?;
     let data = create_data_object(paths)?;
     let source: IDropSource = DropSource.into();
-    unsafe {
-        SHDoDragDrop(
-            Some(hwnd),
-            &data,
-            &source,
-            DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0),
-        )
-        .map_err(|err| format!("드래그 시작 실패: {err}"))?;
-    }
-    Ok(())
+    let result = unsafe { SHDoDragDrop(Some(hwnd), &data, &source, FILE_DROP_EFFECTS) };
+    // OLE captures the mouse and can consume the release that winit expects.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(0)) };
+    result
+        .map(|_| ())
+        .map_err(|err| format!("드래그 시작 실패: {err}"))
 }
 
 fn create_data_object(paths: &[PathBuf]) -> Result<IDataObject, String> {
@@ -578,11 +603,9 @@ unsafe fn paths_from_data_object(data: &IDataObject) -> Result<Vec<PathBuf>, Str
     }
 }
 
-fn set_preferred_drop_effect(data: &IDataObject, effect: u32) -> Result<(), String> {
+fn set_drop_effect_format(data: &IDataObject, name: PCWSTR, effect: u32) -> Result<(), String> {
     unsafe {
-        let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(
-            CFSTR_PREFERREDDROPEFFECT,
-        );
+        let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(name);
         if format == 0 {
             return Err("드롭 효과 형식을 등록할 수 없습니다".to_string());
         }
@@ -590,6 +613,7 @@ fn set_preferred_drop_effect(data: &IDataObject, effect: u32) -> Result<(), Stri
             .map_err(|err| format!("드롭 효과 메모리 할당 실패: {err}"))?;
         let pointer = GlobalLock(global);
         if pointer.is_null() {
+            let _ = GlobalFree(Some(global));
             return Err("드롭 효과 메모리를 잠글 수 없습니다".to_string());
         }
         std::ptr::write_unaligned(pointer as *mut u32, effect);
@@ -606,8 +630,11 @@ fn set_preferred_drop_effect(data: &IDataObject, effect: u32) -> Result<(), Stri
             lindex: -1,
             tymed: TYMED_HGLOBAL.0 as u32,
         };
-        data.SetData(&format_etc, &medium, true)
-            .map_err(|err| format!("드롭 효과 설정 실패: {err}"))
+        if let Err(err) = data.SetData(&format_etc, &medium, true) {
+            let _ = GlobalFree(Some(global));
+            return Err(format!("드롭 효과 설정 실패: {err}"));
+        }
+        Ok(())
     }
 }
 
@@ -640,7 +667,104 @@ unsafe fn preferred_drop_effect(data: &IDataObject) -> Option<u32> {
 }
 
 #[implement(IDropTarget)]
-struct DropTarget;
+struct DropTarget {
+    find_site: Box<dyn Fn(i32, i32) -> Option<DropSite>>,
+    notify: Box<dyn Fn(DropEvent)>,
+    session: RefCell<Option<DropSession>>,
+}
+
+struct DropSession {
+    paths: Vec<PathBuf>,
+    allowed: DROPEFFECT,
+}
+
+impl DropSession {
+    fn new(data: &IDataObject, allowed: DROPEFFECT) -> Option<Self> {
+        let paths = unsafe { paths_from_data_object(data) }.ok()?;
+        (!paths.is_empty()).then_some(Self {
+            paths,
+            allowed: DROPEFFECT(allowed.0 & FILE_DROP_EFFECTS.0),
+        })
+    }
+
+    fn effect(&self, destination: &Path, keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
+        if self
+            .paths
+            .iter()
+            .any(|source| contains_path(source, destination))
+        {
+            return DROPEFFECT_NONE;
+        }
+        let can_copy = self.allowed.0 & DROPEFFECT_COPY.0 != 0;
+        let can_move = self.allowed.0 & DROPEFFECT_MOVE.0 != 0;
+        let ctrl = keys.0 & MK_CONTROL.0 != 0;
+        let shift = keys.0 & MK_SHIFT.0 != 0;
+        let same_volume = self.paths.iter().all(|source| {
+            source
+                .components()
+                .next()
+                .zip(destination.components().next())
+                .is_some_and(|(source, dest)| {
+                    source.as_os_str().eq_ignore_ascii_case(dest.as_os_str())
+                })
+        });
+        let effect = match (ctrl, shift) {
+            (true, false) if can_copy => DROPEFFECT_COPY,
+            (false, true) if can_move => DROPEFFECT_MOVE,
+            (false, false) if can_move && (same_volume || !can_copy) => DROPEFFECT_MOVE,
+            (false, false) if can_copy => DROPEFFECT_COPY,
+            _ => DROPEFFECT_NONE,
+        };
+        if effect == DROPEFFECT_MOVE
+            && self.paths.iter().all(|source| {
+                source.parent().is_some_and(|parent| {
+                    contains_path(parent, destination) && contains_path(destination, parent)
+                })
+            })
+        {
+            return DROPEFFECT_NONE;
+        }
+        effect
+    }
+}
+
+fn contains_path(parent: &Path, path: &Path) -> bool {
+    let mut components = path.components();
+    parent.components().all(|part| {
+        components
+            .next()
+            .is_some_and(|next| part.as_os_str().eq_ignore_ascii_case(next.as_os_str()))
+    })
+}
+
+impl DropTarget {
+    fn site_at(&self, point: POINTL) -> Option<DropSite> {
+        let mut client = POINT {
+            x: point.x,
+            y: point.y,
+        };
+        if !unsafe { ScreenToClient(window_handle()?, &mut client) }.as_bool() {
+            return None;
+        }
+        (self.find_site)(client.x, client.y)
+    }
+
+    fn update_hover(&self, keys: MODIFIERKEYS_FLAGS, point: POINTL, effect: *mut DROPEFFECT) {
+        let current = self.site_at(point);
+        let chosen = self
+            .session
+            .borrow()
+            .as_ref()
+            .zip(current.as_ref())
+            .map_or(DROPEFFECT_NONE, |(session, site)| {
+                session.effect(&site.path, keys)
+            });
+        unsafe { *effect = chosen };
+        (self.notify)(DropEvent::Hover(
+            current.filter(|_| chosen != DROPEFFECT_NONE),
+        ));
+    }
+}
 
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(
@@ -650,26 +774,13 @@ impl IDropTarget_Impl for DropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepted = data
-            .as_ref()
-            .and_then(|data| unsafe { paths_from_data_object(data) }.ok())
-            .is_some_and(|paths| !paths.is_empty());
-        DROP_ACCEPTED.store(accepted, Ordering::Release);
+        self.session.take();
         let allowed = unsafe { *effect };
-        DROP_ALLOWED.store(allowed.0, Ordering::Release);
-        if accepted {
-            push_drop_event(DropEvent::Enter {
-                x: point.x,
-                y: point.y,
-            });
-        }
-        unsafe {
-            *effect = if accepted {
-                drop_effect(allowed, keys)
-            } else {
-                DROPEFFECT_NONE
-            };
-        }
+        self.session.replace(
+            data.as_ref()
+                .and_then(|data| DropSession::new(data, allowed)),
+        );
+        self.update_hover(keys, *point, effect);
         Ok(())
     }
 
@@ -679,27 +790,13 @@ impl IDropTarget_Impl for DropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepted = DROP_ACCEPTED.load(Ordering::Acquire);
-        if accepted {
-            push_drop_event(DropEvent::Over {
-                x: point.x,
-                y: point.y,
-            });
-        }
-        unsafe {
-            *effect = if accepted {
-                drop_effect(DROPEFFECT(DROP_ALLOWED.load(Ordering::Acquire)), keys)
-            } else {
-                DROPEFFECT_NONE
-            };
-        }
+        self.update_hover(keys, *point, effect);
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        DROP_ACCEPTED.store(false, Ordering::Release);
-        DROP_ALLOWED.store(0, Ordering::Release);
-        push_drop_event(DropEvent::Leave);
+        self.session.take();
+        (self.notify)(DropEvent::Hover(None));
         Ok(())
     }
 
@@ -710,43 +807,29 @@ impl IDropTarget_Impl for DropTarget_Impl {
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepted = DROP_ACCEPTED.swap(false, Ordering::AcqRel);
-        let paths = data
-            .as_ref()
-            .and_then(|data| unsafe { paths_from_data_object(data) }.ok())
-            .unwrap_or_default();
-        let chosen = if accepted && !paths.is_empty() {
-            drop_effect(DROPEFFECT(DROP_ALLOWED.load(Ordering::Acquire)), keys)
-        } else {
-            DROPEFFECT_NONE
-        };
-        DROP_ALLOWED.store(0, Ordering::Release);
-        if chosen != DROPEFFECT_NONE {
-            push_drop_event(DropEvent::Drop {
-                paths,
-                x: point.x,
-                y: point.y,
-                copy: chosen == DROPEFFECT_COPY,
-            });
-        }
-        unsafe {
-            *effect = chosen;
+        (self.notify)(DropEvent::Hover(None));
+        unsafe { *effect = DROPEFFECT_NONE };
+        if let Some(session) = self.session.take()
+            && let Some(site) = self.site_at(*point)
+            && let Some(data) = data.as_ref()
+        {
+            let chosen = session.effect(&site.path, keys);
+            if chosen != DROPEFFECT_NONE {
+                if chosen == DROPEFFECT_MOVE {
+                    // The target moves the originals. The source must never delete them.
+                    let _ =
+                        set_drop_effect_format(data, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE.0);
+                } else {
+                    unsafe { *effect = DROPEFFECT_COPY };
+                }
+                (self.notify)(DropEvent::Transfer {
+                    paths: session.paths,
+                    destination: site.path,
+                    copy: chosen == DROPEFFECT_COPY,
+                });
+            }
         }
         Ok(())
-    }
-}
-
-fn drop_effect(allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
-    let copy = allowed.0 & DROPEFFECT_COPY.0 != 0;
-    let move_ = allowed.0 & DROPEFFECT_MOVE.0 != 0;
-    if keys.0 & MK_CONTROL.0 != 0 && copy {
-        DROPEFFECT_COPY
-    } else if move_ {
-        DROPEFFECT_MOVE
-    } else if copy {
-        DROPEFFECT_COPY
-    } else {
-        DROPEFFECT_NONE
     }
 }
 
@@ -762,8 +845,7 @@ impl IDropSource_Impl for DropSource_Impl {
         if escape.as_bool() {
             return windows::Win32::Foundation::DRAGDROP_S_CANCEL;
         }
-        let buttons = MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0;
-        if keys.0 & buttons == 0 {
+        if keys.0 & MK_LBUTTON.0 == 0 {
             windows::Win32::Foundation::DRAGDROP_S_DROP
         } else {
             windows::Win32::Foundation::S_OK
@@ -781,4 +863,151 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FileOperation, file_operation};
+
+    #[test]
+    fn native_folder_drop_copies_and_moves_selected_items() {
+        let root = std::env::temp_dir().join(format!("winfinder-drop-{}", std::process::id()));
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let file = source.join("dragged file.txt");
+        let folder = source.join("dragged folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(&file, "test file").unwrap();
+        std::fs::write(folder.join("nested.txt"), "test folder").unwrap();
+        unsafe { OleInitialize(None) }.unwrap();
+
+        let items = [file.clone(), folder.clone()];
+        let data = create_data_object(&items).unwrap();
+        let session = DropSession::new(&data, FILE_DROP_EFFECTS).unwrap();
+        assert_eq!(session.paths, items);
+        assert_eq!(session.effect(&folder, MK_CONTROL), DROPEFFECT_NONE);
+        assert_eq!(session.effect(&source, MK_SHIFT), DROPEFFECT_NONE);
+        assert_eq!(session.effect(&destination, MK_CONTROL), DROPEFFECT_COPY);
+        assert_eq!(session.effect(&destination, MK_SHIFT), DROPEFFECT_MOVE);
+        drop(data);
+        unsafe { OleUninitialize() };
+
+        let copied_file = destination.join("dragged file.txt");
+        let copied_folder = destination.join("dragged folder");
+        file_operation::perform(&FileOperation::Copy {
+            items: session.paths.clone(),
+            destination: destination.clone(),
+        })
+        .unwrap();
+        assert!(file.is_file() && folder.is_dir());
+        assert!(copied_file.is_file() && copied_folder.join("nested.txt").is_file());
+        std::fs::remove_file(&copied_file).unwrap();
+        std::fs::remove_dir_all(&copied_folder).unwrap();
+
+        file_operation::perform(&FileOperation::Move {
+            items: session.paths,
+            destination,
+        })
+        .unwrap();
+        assert!(!file.exists() && !folder.exists());
+        assert!(copied_file.is_file() && copied_folder.join("nested.txt").is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+pub fn center_on_primary_monitor() {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY, MONITORINFO};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    let Some(hwnd) = window_handle() else { return };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut rect = RECT::default();
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() || GetWindowRect(hwnd, &mut rect).is_err() { return; }
+        let area = info.rcWork;
+        let width = (rect.right - rect.left).min(area.right - area.left);
+        let height = (rect.bottom - rect.top).min(area.bottom - area.top);
+        let _ = SetWindowPos(hwnd, None, area.left + (area.right - area.left - width) / 2,
+            area.top + (area.bottom - area.top - height) / 2, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+    }
+}
+
+pub fn launch_file(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SEE_MASK_FLAG_NO_UI};
+    use windows::Win32::System::Threading::WaitForInputIdle;
+    use windows::Win32::Foundation::CloseHandle;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|err| err.to_string())?;
+        let result = (|| {
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                lpFile: PCWSTR(wide.as_ptr()), nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ShellExecuteExW(&mut info).map_err(|err| err.to_string())?;
+            if !info.hProcess.is_invalid() {
+                let _ = WaitForInputIdle(info.hProcess, 10_000);
+                let _ = CloseHandle(info.hProcess);
+            }
+            Ok(())
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+/// Extract the same resource icon used in Explorer's Status column.
+pub fn status_icon(reference: &str, size: u32) -> Option<(Vec<u8>, u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC,
+        DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ};
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DestroyIcon, HICON, DI_NORMAL};
+    let (file, index) = reference.rsplit_once(',')?;
+    let index: i32 = index.trim().parse().ok()?;
+    let file: Vec<u16> = file.trim().trim_start_matches('@').trim_matches('"').encode_utf16().chain(Some(0)).collect();
+    let size = size.clamp(16, 128);
+    unsafe {
+        let count = ExpandEnvironmentStringsW(PCWSTR(file.as_ptr()), None);
+        if count == 0 || count > 32768 { return None; }
+        let mut expanded = vec![0u16; count as usize];
+        if ExpandEnvironmentStringsW(PCWSTR(file.as_ptr()), Some(&mut expanded)) != count { return None; }
+        let mut icon = HICON::default();
+        SHDefExtractIconW(PCWSTR(expanded.as_ptr()), index, 0, Some(&mut icon), None, size).ok().ok()?;
+        if icon.0.is_null() { return None; }
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() { let _ = DestroyIcon(icon); return None; }
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32, biHeight: -(size as i32), biPlanes: 1, biBitCount: 32,
+            biCompression: BI_RGB.0, ..Default::default()
+        }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = match CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bitmap) => bitmap,
+            Err(_) => { let _ = DestroyIcon(icon); let _ = DeleteDC(dc); return None; }
+        };
+        let previous = SelectObject(dc, HGDIOBJ(bitmap.0));
+        let length = (size * size * 4) as usize;
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, length);
+        let drawn = DrawIconEx(dc, 0, 0, icon, size as i32, size as i32, 0, None, DI_NORMAL).is_ok();
+        let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec();
+        SelectObject(dc, previous);
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(dc);
+        let _ = DestroyIcon(icon);
+        if !drawn { return None; }
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            let alpha = u32::from(pixel[3]);
+            if alpha > 0 { for color in &mut pixel[..3] { *color = ((u32::from(*color) * 255 + alpha / 2) / alpha).min(255) as u8; } }
+        }
+        Some((pixels, size, size))
+    }
 }

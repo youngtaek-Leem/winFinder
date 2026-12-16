@@ -1,8 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod audio;
+#[cfg(windows)]
+mod audio_transfer;
+mod blf_view;
+mod command_completion;
+mod document_preview;
+mod drive_tree;
+mod large_hex;
+mod large_text;
+mod loading;
+#[cfg(all(windows, feature = "portable-windows"))]
+mod ocr;
+mod pdf;
+mod preview_filter;
+mod preview_find;
+mod preview_navigation;
+#[cfg(windows)]
+mod search_tray;
+mod search_ui;
 mod video;
+mod wav_preview;
 
 use eframe::egui;
 use std::path::PathBuf;
@@ -39,23 +59,27 @@ fn run() -> eframe::Result {
             }
         }
     }
-    let mut viewport = egui::ViewportBuilder::default()
+    let icon = image::load_from_memory(include_bytes!("../../../assets/icons/winfinder.png"))
+        .expect("embedded application icon is valid")
+        .into_rgba8();
+    let (width, height) = icon.dimensions();
+    let viewport = egui::ViewportBuilder::default()
+        .with_icon(egui::IconData {
+            rgba: icon.into_raw(),
+            width,
+            height,
+        })
         .with_inner_size([session.window.width, session.window.height])
         .with_min_inner_size([760.0, 500.0])
         .with_drag_and_drop(false)
         .with_title("winFinder");
 
-    if let Some(position) = session.window.position {
-        viewport = viewport.with_position(position);
-    }
-    if session.window.maximized {
-        viewport = viewport.with_maximized(true);
-    }
-
     let options = eframe::NativeOptions {
         viewport,
         renderer: select_renderer(),
-        centered: session.window.position.is_none(),
+        clipboard_shortcuts: false,
+        centered: true,
+        persist_window: false,
         ..Default::default()
     };
 

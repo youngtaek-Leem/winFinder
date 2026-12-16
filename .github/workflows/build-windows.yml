@@ -15,11 +15,10 @@ concurrency:
 
 env:
   TARGET: x86_64-pc-windows-msvc
-  PDFIUM_TAG: chromium%2F8152
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -29,54 +28,45 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-xwin
-        run: cargo install cargo-xwin --locked
+      - name: Prepare pinned PDFium, OCR libraries, and models
+        shell: pwsh
+        run: ./scripts/prepare-search-native.ps1
 
       - name: Build Windows x64
-        run: cargo xwin build -p winfinder-app --release --target "$TARGET"
+        run: cargo build -p winfinder-app --release --locked --features portable-windows --target $env:TARGET
 
-      - name: Verify PE32+ x86-64
-        run: |
-          file "target/$TARGET/release/winFinder.exe"
-          file "target/$TARGET/release/winFinder.exe" | grep -q "PE32+ executable"
-          if objdump -p "target/$TARGET/release/winFinder.exe" | grep -q "VCRUNTIME140"; then
-            echo "winFinder.exe still depends on the dynamic MSVC runtime" >&2
-            exit 1
-          fi
+      - name: Verify embedded Korean and English OCR
+        run: cargo test -p winfinder-app --release --locked --features portable-windows --target $env:TARGET ocr_native
 
-      - name: Download PDFium
+      - name: Verify PE x64 and native dependencies
+        shell: pwsh
         run: |
-          curl -L --fail --retry 3 -o /tmp/pdfium-win-x64.tgz \
-            "https://github.com/bblanchon/pdfium-binaries/releases/download/${PDFIUM_TAG}/pdfium-win-x64.tgz"
-          mkdir -p /tmp/pdfium
-          tar -xzf /tmp/pdfium-win-x64.tgz -C /tmp/pdfium
-          find /tmp/pdfium -name "pdfium.dll" -print
+          $vs = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $dumpbin = & $vs -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin.exe is unavailable' }
+          $exe = "target/$env:TARGET/release/winFinder.exe"
+          $headers = & $dumpbin /headers /dependents $exe
+          if ($LASTEXITCODE -ne 0 -or !($headers -match 'machine \(x64\)')) {
+              throw 'Expected a Windows x64 executable'
+          }
+          if ($headers -match '(?i)(pdfium|tesseract\w*|leptonica\S*|vcruntime\w*|msvcp\d+\w*|vcomp\w*)\.dll') {
+              throw 'Executable imports a separately distributed native DLL'
+          }
 
       - name: Package portable zip
         id: package
+        shell: pwsh
         run: |
-          set -eu
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
-            VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")"
-          fi
-          ZIP="winFinder-${VERSION}-windows-x64.zip"
-
-          mkdir -p dist/winFinder
-          cp "target/$TARGET/release/winFinder.exe" dist/winFinder/
-          PDFIUM_DLL="$(find /tmp/pdfium -name 'pdfium.dll' | head -n 1)"
-          test -n "$PDFIUM_DLL"
-          cp "$PDFIUM_DLL" dist/winFinder/
-          cp README.md LICENSE THIRD_PARTY_NOTICES.md dist/winFinder/
-          cp assets/fonts/OFL.txt dist/winFinder/Pretendard-OFL.txt
-          mkdir -p dist/winFinder/pdfium-licenses
-          cp -R /tmp/pdfium/licenses/. dist/winFinder/pdfium-licenses/
-          cp /tmp/pdfium/LICENSE dist/winFinder/pdfium-licenses/LICENSE
-
-          (cd dist/winFinder && zip -r "../../${ZIP}" .)
-          shasum -a 256 "${ZIP}" > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          echo "zip=${ZIP}" >> "$GITHUB_OUTPUT"
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') }
+                     else { (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({$_.name -eq 'winfinder-app'}).version }
+          $zip = "winFinder-$version-windows-x64.zip"
+          New-Item -ItemType Directory -Force 'dist/winFinder' | Out-Null
+          Copy-Item "target/$env:TARGET/release/winFinder.exe", README.md, LICENSE, THIRD_PARTY_NOTICES.md 'dist/winFinder'
+          Copy-Item 'assets/fonts/OFL.txt' 'dist/winFinder/Pretendard-OFL.txt'
+          Copy-Item $env:WINFINDER_NATIVE_LICENSES 'dist/winFinder/licenses' -Recurse
+          Compress-Archive 'dist/winFinder/*' $zip
+          "$((Get-FileHash $zip).Hash.ToLowerInvariant())  $zip" | Set-Content SHA256SUMS.txt
+          "zip=$zip" | Add-Content $env:GITHUB_OUTPUT
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

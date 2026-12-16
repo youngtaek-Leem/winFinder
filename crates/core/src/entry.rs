@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -18,6 +19,17 @@ pub struct Entry {
     pub attributes: u32,
     pub hidden: bool,
     pub extension: String,
+    pub one_drive: Option<OneDriveStatus>,
+    pub one_drive_shared: bool,
+    pub one_drive_icons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OneDriveStatus {
+    OnlineOnly,
+    LocallyAvailable,
+    AlwaysAvailable,
+    NotInSync,
 }
 
 impl Entry {
@@ -27,6 +39,11 @@ impl Entry {
 
     pub fn is_system(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_SYSTEM != 0
+    }
+
+    pub fn is_waiting_for_one_drive_download(&self) -> bool {
+        self.one_drive == Some(OneDriveStatus::NotInSync)
+            && self.attributes & FILE_ATTRIBUTE_PINNED != 0
     }
 
     pub fn type_label(&self) -> &str {
@@ -85,7 +102,7 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, descending: bool) {
     });
 }
 
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();
     loop {
@@ -143,6 +160,9 @@ mod tests {
             attributes: 0,
             hidden: false,
             extension: String::new(),
+            one_drive: None,
+            one_drive_shared: false,
+            one_drive_icons: Vec::new(),
         }
     }
 

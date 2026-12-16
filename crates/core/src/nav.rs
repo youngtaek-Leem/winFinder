@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
@@ -68,6 +68,20 @@ impl History {
         self.current()
             .and_then(|path| path.parent())
             .map(PathBuf::from)
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&Path) -> bool) {
+        let mut retained = 0_usize;
+        let mut index = 0;
+        self.stack.retain(|path| {
+            let keep_path = keep(path);
+            if keep_path && index <= self.index {
+                retained += 1;
+            }
+            index += 1;
+            keep_path
+        });
+        self.index = retained.saturating_sub(1);
     }
 
     pub fn normalize(&mut self) {

@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const STATE_VERSION: u32 = 4;
+pub const STATE_VERSION: u32 = 5;
+pub const DEFAULT_SIDEBAR_SPLITS: [f32; 2] = [0.3, 0.5];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -25,6 +26,14 @@ pub struct Session {
     pub active_pane: usize,
     #[serde(default)]
     pub panes: Vec<PaneState>,
+    #[serde(default)]
+    pub favorites: Vec<PathBuf>,
+    #[serde(default)]
+    pub search_folders: Vec<PathBuf>,
+    #[serde(default = "default_sidebar_splits")]
+    pub sidebar_splits: [f32; 2],
+    #[serde(default)]
+    pub search_tray: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +139,10 @@ impl Default for Session {
             split_y: default_split(),
             active_pane: 0,
             panes: (0..MAX_PANES).map(|_| PaneState::default()).collect(),
+            favorites: Vec::new(),
+            search_folders: Vec::new(),
+            sidebar_splits: DEFAULT_SIDEBAR_SPLITS,
+            search_tray: false,
         }
     }
 }
@@ -139,6 +152,14 @@ impl Session {
         let previous_version = self.version;
         self.split_x = self.split_x.clamp(0.1, 0.9);
         self.split_y = self.split_y.clamp(0.1, 0.9);
+        self.favorites.dedup();
+        let mut seen = std::collections::HashSet::new();
+        self.search_folders
+            .retain(|path| path.is_absolute() && seen.insert(path.clone()));
+        let [first, second] = self.sidebar_splits;
+        if !(0.0 < first && first < second && second < 1.0) {
+            self.sidebar_splits = DEFAULT_SIDEBAR_SPLITS;
+        }
 
         if self.panes.is_empty() {
             self.panes = (0..MAX_PANES).map(|_| PaneState::default()).collect();
@@ -205,16 +226,66 @@ impl Session {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                let _ = std::fs::remove_file(&path);
-                std::fs::rename(&tmp, &path)
-            }
-        }
+        save_bytes(&path, &json)
     }
+}
+
+fn default_sidebar_splits() -> [f32; 2] {
+    DEFAULT_SIDEBAR_SPLITS
+}
+
+fn save_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let (tmp, mut file) = loop {
+        let suffix = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{suffix}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    use windows::core::PCWSTR;
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(from.as_ptr()),
+            PCWSTR(to.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|err| io::Error::from_raw_os_error(err.code().0 & 0xffff))
+}
+
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
 }
 
 pub fn state_path() -> Option<PathBuf> {
@@ -236,6 +307,19 @@ pub fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_replaces_existing_file_and_preserves_it_on_failure() {
+        let dir = std::env::temp_dir().join(format!("winfinder-state-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, b"old").unwrap();
+        save_bytes(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(replace_file(&dir.join("missing"), &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn normalize_enforces_limits() {
