@@ -245,25 +245,76 @@ impl Mail {
         chrono::DateTime::from_timestamp(seconds, 0).map(|date| date.timestamp())
     }
 
+    pub(crate) fn evidence(
+        &self,
+        location: &Location,
+        ocr: &Ocr,
+        running: &dyn Fn() -> bool,
+    ) -> io::Result<crate::evidence::Document> {
+        let headers = self.headers();
+        let rows = self.attachments();
+        let mut document = if let Some(id) = location.attachment {
+            let row = rows
+                .iter()
+                .find(|row| row.id == id)
+                .ok_or_else(missing_node)?;
+            if row.size.is_some_and(|size| size > ATTACHMENT_LIMIT) {
+                return Err(io::Error::other("attachment too large"));
+            }
+            let attachment = self.attachment(id)?;
+            let name = attachment_name(self, row, attachment.as_ref());
+            if !extract::supported(Path::new(&name))
+                || extract::extension(Path::new(&name)) == "pst"
+            {
+                return Err(io::Error::other("unsupported attachment format"));
+            }
+            let Some(AttachmentData::Binary(bytes)) = attachment.data() else {
+                return Err(missing_node());
+            };
+            crate::evidence::attachment(&name, bytes.buffer(), ocr, running)?
+        } else {
+            let body = self.body();
+            crate::evidence::Document {
+                blocks: vec![crate::evidence::Block {
+                    locator: "mail body".into(),
+                    text: body,
+                }],
+                ..Default::default()
+            }
+        };
+        document.mail = Some(
+            serde_json::json!({"subject":headers.subject,"from":headers.from,"to":headers.to,"received":headers.received,"sent":headers.sent,"node":location.node,"attachment":location.attachment}),
+        );
+        document.attachments = rows
+            .into_iter()
+            .map(|row| {
+                let name = row
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("attachment-{}", row.id));
+                (row.id, name)
+            })
+            .collect();
+        Ok(document)
+    }
+
     pub(crate) fn visit_attachments(
         &self,
         ocr: &Ocr,
         running: &dyn Fn() -> bool,
-        mut visit: impl FnMut(&str, &str) -> io::Result<()>,
+        mut visit: impl FnMut(u32, &str, &str, Option<&crate::evidence::Document>) -> io::Result<()>,
     ) -> io::Result<usize> {
         let mut skipped = 0;
         for row in self.attachments() {
             extract::check_running(running)?;
             if row.size.is_some_and(|size| size > ATTACHMENT_LIMIT)
                 || row.name.as_ref().is_some_and(|name| {
-                    !matches!(
-                        extract::extension(Path::new(name)).as_str(),
-                        "docx" | "xlsx" | "pptx" | "pdf"
-                    )
+                    !extract::supported(Path::new(name))
+                        || extract::extension(Path::new(name)) == "pst"
                 })
             {
                 if let Some(name) = &row.name {
-                    visit(name, "")?;
+                    visit(row.id, name, "", None)?;
                 }
                 if row.size.is_some_and(|size| size > ATTACHMENT_LIMIT) {
                     skipped += 1;
@@ -272,21 +323,26 @@ impl Mail {
             }
             let Ok(data) = self.attachment(row.id) else {
                 if let Some(name) = &row.name {
-                    visit(name, "")?;
+                    visit(row.id, name, "", None)?;
                 }
                 skipped += 1;
                 continue;
             };
             let name = attachment_name(self, &row, data.as_ref());
             let Some(AttachmentData::Binary(bytes)) = data.data() else {
-                visit(&name, "")?;
+                visit(row.id, &name, "", None)?;
                 continue;
             };
-            match extract::attachment(&name, bytes.buffer(), ocr, running) {
-                Ok(text) => visit(&name, text.as_deref().unwrap_or_default())?,
+            match crate::evidence::attachment(&name, bytes.buffer(), ocr, running) {
+                Ok(document) => visit(
+                    row.id,
+                    &name,
+                    &crate::evidence::joined(&document),
+                    Some(&document),
+                )?,
                 Err(_) => {
                     extract::check_running(running)?;
-                    visit(&name, "")?;
+                    visit(row.id, &name, "", None)?;
                     skipped += 1;
                 }
             }

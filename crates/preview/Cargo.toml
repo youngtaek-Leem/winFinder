@@ -9,10 +9,16 @@ static-pdfium = ["pdfium-render/static"]
 
 [dependencies]
 aho-corasick = "1"
+cfb = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+codepage = "0.1"
+compressed-rtf = "1"
 itoa = "1"
 memchr = "2"
 image.workspace = true
 chardetng.workspace = true
 encoding_rs.workspace = true
 flate2 = "1"
+mail-parser = { version = "1", features = ["full_encoding"] }
 pdfium-render.workspace = true
+rtf-parser-tt = "0.6"

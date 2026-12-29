@@ -7,6 +7,8 @@ pub mod blf;
 pub mod filter;
 pub mod hex;
 pub mod large_text;
+mod mail;
+mod msg;
 
 pub const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 pub const LARGE_TEXT_THRESHOLD: u64 = MAX_TEXT_BYTES;
@@ -162,6 +164,8 @@ pub fn load(path: &Path) -> Preview {
             Err(err) => Preview::Error(err),
         },
         "bin" | "dll" | "exe" => load_as_hex(path),
+        "eml" => mail::load(path),
+        "msg" => msg::load(path),
         "blf" => match std::fs::metadata(path) {
             Ok(metadata) => Preview::CanLog {
                 size: metadata.len(),

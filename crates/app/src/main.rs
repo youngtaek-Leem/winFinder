@@ -27,6 +27,8 @@ mod wav_preview;
 use eframe::egui;
 use std::path::PathBuf;
 
+const APP_TITLE: &str = "winFinder Rev 1.0";
+
 fn main() {
     install_panic_hook();
     if let Err(error) = run() {
@@ -72,7 +74,7 @@ fn run() -> eframe::Result {
         .with_inner_size([session.window.width, session.window.height])
         .with_min_inner_size([760.0, 500.0])
         .with_drag_and_drop(false)
-        .with_title("winFinder");
+        .with_title(APP_TITLE);
 
     let options = eframe::NativeOptions {
         viewport,
@@ -84,7 +86,7 @@ fn run() -> eframe::Result {
     };
 
     eframe::run_native(
-        "winFinder",
+        APP_TITLE,
         options,
         Box::new(move |cc| Ok(Box::new(app::WinFinderApp::new(cc, session, ephemeral)))),
     )

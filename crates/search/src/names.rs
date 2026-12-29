@@ -14,7 +14,7 @@ use std::time::UNIX_EPOCH;
 use winfinder_core::{Entry, OneDriveStatus, fs::list_search_dir};
 
 use crate::RESULT_PAGE_SIZE as LIMIT;
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 
 #[derive(Clone, rkyv::Archive, rkyv::Serialize)]
 pub(crate) struct Record {
@@ -27,6 +27,7 @@ pub(crate) struct Record {
     pub is_dir: bool,
     pub size: u64,
     pub modified: i64,
+    pub created: i64,
     pub online: bool,
 }
 
@@ -51,6 +52,11 @@ impl Record {
                         .ok()
                         .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
                 })
+                .unwrap_or(-1),
+            created: entry
+                .created
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
                 .unwrap_or(-1),
             online: entry.one_drive == Some(OneDriveStatus::OnlineOnly)
                 || entry.attributes & crate::RECALL_OR_OFFLINE != 0,
@@ -134,6 +140,7 @@ impl ArchivedRecord {
 fn metadata(modified: i64, status: Option<OneDriveStatus>) -> HitMetadata {
     HitMetadata {
         modified: (modified >= 0).then_some(modified),
+        created: None,
         status,
     }
 }
@@ -153,8 +160,58 @@ fn path_from_wide(wide: impl Iterator<Item = u16>) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&wide))
 }
 
+mod legacy {
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    pub(super) struct Record {
+        pub display_path: String,
+        #[cfg(windows)]
+        pub exact_path: Option<Vec<u16>>,
+        pub lower: String,
+        pub initials: String,
+        pub extension: String,
+        pub is_dir: bool,
+        pub size: u64,
+        pub modified: i64,
+        pub online: bool,
+    }
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    #[allow(dead_code)] // Also serialized by the migration fixture.
+    pub(super) struct Snapshot {
+        pub version: u32,
+        pub roots: Vec<String>,
+        pub records: Vec<Record>,
+    }
+}
+impl legacy::ArchivedRecord {
+    fn path(&self) -> PathBuf {
+        #[cfg(windows)]
+        if let Some(wide) = self.exact_path.as_ref() {
+            return path_from_wide(wide.iter().map(|v| v.to_native()));
+        }
+        PathBuf::from(self.display_path.as_str())
+    }
+    fn metadata(&self) -> HitMetadata {
+        metadata(
+            self.modified.to_native(),
+            self.online.then_some(OneDriveStatus::OnlineOnly),
+        )
+    }
+    fn fields(&self) -> NameFields<'_> {
+        NameFields {
+            is_dir: self.is_dir,
+            lower: self.lower.as_str(),
+            initials: self.initials.as_str(),
+            extension: self.extension.as_str(),
+            metadata: self.metadata(),
+        }
+    }
+}
+fn legacy_archived(map: &Mmap) -> &legacy::ArchivedSnapshot {
+    unsafe { rkyv::access_unchecked::<legacy::ArchivedSnapshot>(map) }
+}
 pub(crate) enum Catalog {
     Cached(Mmap),
+    Legacy(Mmap),
     Live(Vec<LiveRecord>),
 }
 
@@ -166,27 +223,47 @@ struct Snapshot {
 }
 
 impl Catalog {
-    pub fn load(path: &Path, roots: &[PathBuf]) -> Option<Self> {
+    pub(crate) fn load_existing(path: &Path) -> Option<Self> {
         let file = File::open(path).ok()?;
-        // The writer always replaces the snapshot and never edits a mapped file.
         let map = unsafe { Mmap::map(&file).ok()? };
-        let archive = rkyv::access::<ArchivedSnapshot, Error>(&map).ok()?;
-        if archive.version != SNAPSHOT_VERSION
-            || archive.roots.len() != roots.len()
-            || archive
-                .roots
+        if rkyv::access::<ArchivedSnapshot, Error>(&map)
+            .ok()
+            .is_some_and(|s| s.version == SNAPSHOT_VERSION)
+        {
+            return Some(Self::Cached(map));
+        }
+        if rkyv::access::<legacy::ArchivedSnapshot, Error>(&map)
+            .ok()
+            .is_some_and(|s| s.version == 1)
+        {
+            return Some(Self::Legacy(map));
+        }
+        None
+    }
+    pub fn load(path: &Path, roots: &[PathBuf]) -> Option<Self> {
+        let catalog = Self::load_existing(path)?;
+        let saved = match &catalog {
+            Self::Cached(map) => &archived(map).roots,
+            Self::Legacy(map) => &legacy_archived(map).roots,
+            _ => unreachable!(),
+        };
+        if saved.len() != roots.len()
+            || saved
                 .iter()
                 .zip(roots)
-                .any(|(saved, root)| saved.as_str() != root.to_string_lossy())
+                .any(|(a, b)| a.as_str() != b.to_string_lossy())
         {
             return None;
         }
-        Some(Self::Cached(map))
+        Some(catalog)
     }
-
+    pub(crate) fn has_creation_dates(&self) -> bool {
+        !matches!(self, Self::Legacy(_))
+    }
     pub fn len(&self) -> usize {
         match self {
             Self::Cached(map) => archived(map).records.len(),
+            Self::Legacy(map) => legacy_archived(map).records.len(),
             Self::Live(records) => records.len(),
         }
     }
@@ -213,6 +290,15 @@ impl Catalog {
                 ArchivedRecord::path,
                 ArchivedRecord::fields,
             ),
+            Self::Legacy(map) => search(
+                &legacy_archived(map).records,
+                &query,
+                roots,
+                offset,
+                order,
+                legacy::ArchivedRecord::path,
+                legacy::ArchivedRecord::fields,
+            ),
             Self::Live(records) => search(
                 records,
                 &query,
@@ -223,6 +309,58 @@ impl Catalog {
                 LiveRecord::fields,
             ),
         }
+    }
+
+    pub(crate) fn visit_research(
+        &self,
+        input: &str,
+        mode: NameSearchMode,
+        all_terms: bool,
+        roots: &[PathBuf],
+        running: impl Fn() -> bool + Sync,
+        mut visit: impl FnMut(FileHit) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut query = NameQuery::new(input, mode);
+        if all_terms {
+            query.phrase = None;
+        }
+        let mut check = |path: PathBuf, fields: NameFields<'_>, created: i64| {
+            if roots.iter().any(|root| contains(root, &path)) {
+                let mut metadata = fields.metadata;
+                metadata.created = (created >= 0).then_some(created);
+                visit(FileHit {
+                    path,
+                    is_dir: fields.is_dir,
+                    metadata,
+                })?;
+            }
+            Ok::<_, io::Error>(())
+        };
+        match self {
+            Self::Cached(map) => {
+                let entries = &archived(map).records;
+                for i in research_matches(entries, &query, ArchivedRecord::fields, &running)? {
+                    let entry = &entries[i];
+                    check(entry.path(), entry.fields(), entry.created.to_native())?;
+                }
+            }
+            Self::Legacy(map) => {
+                let entries = &legacy_archived(map).records;
+                for i in
+                    research_matches(entries, &query, legacy::ArchivedRecord::fields, &running)?
+                {
+                    let entry = &entries[i];
+                    check(entry.path(), entry.fields(), -1)?;
+                }
+            }
+            Self::Live(entries) => {
+                for i in research_matches(entries, &query, LiveRecord::fields, &running)? {
+                    let entry = &entries[i];
+                    check(entry.path(), entry.fields(), entry.created)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn fill_content_metadata(&self, hits: &mut [ContentHit]) {
@@ -256,6 +394,17 @@ impl Catalog {
         match self {
             Self::Cached(map) => {
                 for entry in archived(map).records.iter() {
+                    if record(
+                        entry.lower.as_str(),
+                        entry.display_path.as_str(),
+                        entry.metadata(),
+                    ) {
+                        break;
+                    }
+                }
+            }
+            Self::Legacy(map) => {
+                for entry in legacy_archived(map).records.iter() {
                     if record(
                         entry.lower.as_str(),
                         entry.display_path.as_str(),
@@ -304,6 +453,42 @@ pub(crate) fn save(path: &Path, records: Vec<LiveRecord>, roots: &[PathBuf]) -> 
     file.sync_all()?;
     drop(file);
     std::fs::rename(staging, path)
+}
+
+// Parallel preselection keeps only record indices (8 bytes/match), not paths or sources.
+// Indexed chunk collection preserves deterministic traversal order across requests.
+fn research_matches<T: Sync>(
+    entries: &[T],
+    query: &NameQuery<'_>,
+    fields: impl Fn(&T) -> NameFields<'_> + Sync,
+    running: &(impl Fn() -> bool + Sync),
+) -> io::Result<Vec<usize>> {
+    let chunks: io::Result<Vec<Vec<usize>>> = entries
+        .par_chunks(16_384)
+        .enumerate()
+        .map(|(chunk, entries)| {
+            let mut matches = Vec::new();
+            for (offset, entry) in entries.iter().enumerate() {
+                if offset % 1024 == 0 && !running() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "request cancelled or timed out",
+                    ));
+                }
+                let fields = fields(entry);
+                if query.matches(
+                    fields.is_dir,
+                    fields.lower,
+                    fields.initials,
+                    fields.extension,
+                ) {
+                    matches.push(chunk * 16_384 + offset);
+                }
+            }
+            Ok(matches)
+        })
+        .collect();
+    Ok(chunks?.into_iter().flatten().collect())
 }
 
 struct NameFields<'a> {
@@ -619,8 +804,8 @@ mod tests {
                     hidden: false,
                     extension: "txt".to_owned(),
                     one_drive: None,
-            one_drive_shared: false,
-            one_drive_icons: Vec::new(),
+                    one_drive_shared: false,
+                    one_drive_icons: Vec::new(),
                 })
             })
             .collect();
@@ -819,5 +1004,60 @@ mod tests {
             .map(|file| file.unwrap().metadata().unwrap().len())
             .sum();
         eprintln!("Tantivy index {index_bytes} bytes versus {bytes} source bytes");
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    #[test]
+    fn legacy_snapshot_remains_searchable_without_creation_dates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        let path = root.join("report.txt").to_string_lossy().into_owned();
+        let record = legacy::Record {
+            display_path: path.clone(),
+            #[cfg(windows)]
+            exact_path: None,
+            lower: path.to_lowercase().replace('\\', "/"),
+            initials: initials(&path.to_lowercase()),
+            extension: "txt".into(),
+            is_dir: false,
+            size: 1,
+            modified: 123,
+            online: false,
+        };
+        let data = rkyv::to_bytes::<Error>(&legacy::Snapshot {
+            version: 1,
+            roots: vec![root.to_string_lossy().into_owned()],
+            records: vec![record],
+        })
+        .unwrap();
+        let snapshot = temp.path().join("names.rkyv");
+        std::fs::write(&snapshot, data).unwrap();
+        let catalog = Catalog::load(&snapshot, &[root.clone()]).unwrap();
+        assert!(!catalog.has_creation_dates());
+        assert_eq!(
+            catalog
+                .search("report", NameSearchMode::FileName, &[root.clone()], 0, None)
+                .total,
+            1
+        );
+        let mut count = 0;
+        catalog
+            .visit_research(
+                "report",
+                NameSearchMode::FileName,
+                false,
+                &[root],
+                || true,
+                |hit| {
+                    count += 1;
+                    assert_eq!(hit.metadata.created, None);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

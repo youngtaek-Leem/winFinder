@@ -33,10 +33,10 @@ jobs:
         run: ./scripts/prepare-search-native.ps1
 
       - name: Build Windows x64
-        run: cargo build -p winfinder-app --release --locked --features portable-windows --target $env:TARGET
+        run: cargo build -p winfinder-app -p winfinder-mcp --release --locked --features winfinder-app/portable-windows,winfinder-mcp/portable-windows --target $env:TARGET
 
       - name: Verify embedded Korean and English OCR
-        run: cargo test -p winfinder-app --release --locked --features portable-windows --target $env:TARGET ocr_native
+        run: cargo test -p winfinder-ocr --release --locked --features native --target $env:TARGET ocr_native
 
       - name: Verify PE x64 and native dependencies
         shell: pwsh
@@ -61,7 +61,10 @@ jobs:
                      else { (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({$_.name -eq 'winfinder-app'}).version }
           $zip = "winFinder-$version-windows-x64.zip"
           New-Item -ItemType Directory -Force 'dist/winFinder' | Out-Null
-          Copy-Item "target/$env:TARGET/release/winFinder.exe", README.md, LICENSE, THIRD_PARTY_NOTICES.md 'dist/winFinder'
+          Copy-Item "target/$env:TARGET/release/winFinder.exe", "target/$env:TARGET/release/winfinder-mcp.exe", README.md, LICENSE, THIRD_PARTY_NOTICES.md 'dist/winFinder'
+          New-Item -ItemType Directory -Force 'dist/winFinder/docs', 'dist/winFinder/scripts' | Out-Null
+          Copy-Item 'docs/CODEX_RESEARCH.md' 'dist/winFinder/docs/CODEX_RESEARCH.md'
+          Copy-Item 'scripts/install-codex-mcp.ps1' 'dist/winFinder/scripts/install-codex-mcp.ps1'
           Copy-Item 'assets/fonts/OFL.txt' 'dist/winFinder/Pretendard-OFL.txt'
           Copy-Item $env:WINFINDER_NATIVE_LICENSES 'dist/winFinder/licenses' -Recurse
           Compress-Archive 'dist/winFinder/*' $zip

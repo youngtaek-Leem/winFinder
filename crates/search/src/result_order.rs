@@ -6,6 +6,7 @@ use winfinder_core::OneDriveStatus;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HitMetadata {
     pub modified: Option<i64>,
+    pub created: Option<i64>,
     pub status: Option<OneDriveStatus>,
 }
 

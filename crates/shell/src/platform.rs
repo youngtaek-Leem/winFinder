@@ -1,29 +1,34 @@
-use crate::{ClipboardFiles, DropEvent, DropSite};
+use crate::{DropEvent, DropSite};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{
-    GlobalFree, HGLOBAL, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM,
+    GlobalFree, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize, DVASPECT_CONTENT,
     FORMATETC, IBindCtx, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW,
+};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource, IDropSource_Impl,
-    IDropTarget, IDropTarget_Impl, OleFlushClipboard, OleGetClipboard, OleInitialize,
-    OleSetClipboard, OleUninitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropSource,
+    IDropSource_Impl, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize,
+    RegisterDragDrop, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{
     MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
 use windows::Win32::UI::Shell::{
     BHID_SFObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-    DefSubclassProc, IContextMenu, IContextMenu2, IContextMenu3, ILFindLastID, ILFree,
-    IShellFolder, IShellItem, IShellItemArray, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
+    CFSTR_FILEDESCRIPTORA, CFSTR_FILEDESCRIPTORW, CFSTR_SHELLIDLIST, DefSubclassProc,
+    IContextMenu, IContextMenu2, IContextMenu3, IDataObjectAsyncCapability,
+    ILFindLastID, ILFree, IShellFolder, IShellItem, IShellItemArray, OAIF_ALLOW_REGISTRATION,
+    OAIF_EXEC, OPENASINFO,
     RemoveWindowSubclass, SHBindToParent, SHCreateDataObject, SHCreateItemFromParsingName,
     SHCreateShellItemArrayFromDataObject, SHDoDragDrop, SHMultiFileProperties, SHOP_FILEPATH,
     SHObjectProperties, SHOpenWithDialog, SHParseDisplayName, SIGDN_FILESYSPATH, SetWindowSubclass,
@@ -38,14 +43,11 @@ use windows::core::{BOOL as CoreBOOL, Interface, PCSTR, PCWSTR, PWSTR, Ref, impl
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static OLE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static DROP_TARGET_REGISTERED: AtomicBool = AtomicBool::new(false);
-static CLIPBOARD_CUT: AtomicBool = AtomicBool::new(false);
-static INTERNAL_CLIPBOARD: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
 const FILE_DROP_EFFECTS: DROPEFFECT = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
 
 const SUBCLASS_ID: usize = 0x7766_6e64;
 const ID_CMD_FIRST: u32 = 1;
 const ID_CMD_LAST: u32 = 0x7fff;
-const CFSTR_PREFERREDDROPEFFECT: windows::core::PCWSTR = windows::core::w!("Preferred DropEffect");
 const CFSTR_PERFORMEDDROPEFFECT: windows::core::PCWSTR = windows::core::w!("Performed DropEffect");
 
 pub fn init() -> Result<(), String> {
@@ -176,13 +178,14 @@ pub fn show_context_menu(
         .0 as u32;
         let _ = RemoveWindowSubclass(hwnd, Some(menu_subclass_proc), SUBCLASS_ID);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(hmenu);
 
+        // The shell's New handler reads the selected submenu item during invocation.
         let result = if command != 0 {
             invoke_context_command(&(*context_ptr).menu, hwnd, command)
         } else {
             Ok(())
         };
+        let _ = DestroyMenu(hmenu);
         drop(Box::from_raw(context_ptr));
         result?;
     }
@@ -298,88 +301,70 @@ unsafe extern "system" fn menu_subclass_proc(
 }
 
 pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
-    if paths.is_empty() {
-        return Err("복사할 항목이 없습니다".to_string());
-    }
-    let data = create_data_object(paths)?;
-    let _ = set_drop_effect_format(
-        &data,
-        CFSTR_PREFERREDDROPEFFECT,
-        if cut {
-            DROPEFFECT_MOVE.0
-        } else {
-            DROPEFFECT_COPY.0
-        },
-    );
-    unsafe {
-        OleSetClipboard(&data).map_err(|err| format!("클립보드 설정 실패: {err}"))?;
-        let _ = OleFlushClipboard();
-    }
-    CLIPBOARD_CUT.store(cut, Ordering::Release);
-    if let Ok(mut internal) = INTERNAL_CLIPBOARD
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-    {
-        *internal = paths.to_vec();
-    }
-    Ok(())
+    let owner = hwnd()?;
+    let menu = unsafe { build_context_menu(paths, None, owner) }?;
+    let verb = if cut { windows::core::s!("cut") } else { windows::core::s!("copy") };
+    invoke_clipboard_verb(&menu, owner, verb)
+}
+
+fn invoke_clipboard_verb(menu: &IContextMenu, owner: HWND, verb: PCSTR) -> Result<(), String> {
+    let command = CMINVOKECOMMANDINFO {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
+        hwnd: owner,
+        lpVerb: verb,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { menu.InvokeCommand(&command) }
+        .map_err(|error| format!("Windows 파일 클립보드 명령 실패: {error}"))
+}
+
+fn with_open_clipboard<T>(
+    owner: Option<HWND>,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    unsafe { OpenClipboard(owner) }.map_err(|err| format!("클립보드 열기 실패: {err}"))?;
+    let result = operation();
+    let _ = unsafe { CloseClipboard() };
+    result
 }
 
 pub fn clipboard_sequence() -> u32 {
-    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 pub fn clear_clipboard_if_unchanged(sequence: u32) -> Result<bool, String> {
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-    };
     if sequence == 0 {
         return Ok(false);
     }
-    unsafe {
-        OpenClipboard(Some(hwnd()?)).map_err(|err| format!("클립보드 열기 실패: {err}"))?;
-        let result = if GetClipboardSequenceNumber() == sequence {
+    with_open_clipboard(Some(hwnd()?), || unsafe {
+        if GetClipboardSequenceNumber() == sequence {
             EmptyClipboard()
                 .map(|_| true)
                 .map_err(|err| format!("클립보드 지우기 실패: {err}"))
         } else {
             Ok(false)
-        };
-        let _ = CloseClipboard();
-        if matches!(result, Ok(true)) {
-            CLIPBOARD_CUT.store(false, Ordering::Release);
-            if let Ok(mut internal) = INTERNAL_CLIPBOARD
-                .get_or_init(|| Mutex::new(Vec::new()))
-                .lock()
-            {
-                internal.clear();
-            }
         }
-        result
-    }
+    })
 }
 
-pub fn clipboard_files() -> Result<Option<ClipboardFiles>, String> {
-    let data = unsafe { OleGetClipboard() }.map_err(|err| format!("클립보드 읽기 실패: {err}"))?;
-    let paths = unsafe { paths_from_data_object(&data) }.unwrap_or_default();
-    if paths.is_empty() {
-        return Ok(None);
+pub fn paste_clipboard_files(destination: &Path) -> Result<bool, String> {
+    // RDP can expose descriptors and streams without local paths. The folder's
+    // Paste command lets the shell retrieve them from the clipboard provider.
+    let available = unsafe {
+        IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok()
+            || [CFSTR_FILEDESCRIPTORW, CFSTR_FILEDESCRIPTORA, CFSTR_SHELLIDLIST]
+                .into_iter()
+                .map(|name| RegisterClipboardFormatW(name))
+                .any(|format| format != 0 && IsClipboardFormatAvailable(format).is_ok())
+    };
+    if !available {
+        return Ok(false);
     }
-    let internal_cut = INTERNAL_CLIPBOARD
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .map(|internal| {
-            CLIPBOARD_CUT.load(Ordering::Acquire)
-                && internal.len() == paths.len()
-                && internal.iter().all(|path| paths.contains(path))
-        })
-        .unwrap_or(false);
-    let external_cut = unsafe { preferred_drop_effect(&data) }
-        .is_some_and(|effect| effect & DROPEFFECT_MOVE.0 != 0);
-    Ok(Some(ClipboardFiles {
-        paths,
-        cut: internal_cut || external_cut,
-    }))
+    let owner = hwnd()?;
+    let menu = unsafe { build_context_menu(&[], Some(destination), owner) }?;
+    invoke_clipboard_verb(&menu, owner, windows::core::s!("paste"))?;
+    Ok(true)
 }
 
 pub fn show_properties(paths: &[PathBuf]) -> Result<(), String> {
@@ -638,33 +623,6 @@ fn set_drop_effect_format(data: &IDataObject, name: PCWSTR, effect: u32) -> Resu
     }
 }
 
-unsafe fn preferred_drop_effect(data: &IDataObject) -> Option<u32> {
-    unsafe {
-        let format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(
-            CFSTR_PREFERREDDROPEFFECT,
-        );
-        if format == 0 {
-            return None;
-        }
-        let format_etc = FORMATETC {
-            cfFormat: format as u16,
-            ptd: std::ptr::null_mut(),
-            dwAspect: DVASPECT_CONTENT.0,
-            lindex: -1,
-            tymed: TYMED_HGLOBAL.0 as u32,
-        };
-        let mut medium = data.GetData(&format_etc).ok()?;
-        let pointer = GlobalLock(HGLOBAL(medium.u.hGlobal.0));
-        let effect = if pointer.is_null() {
-            None
-        } else {
-            Some(std::ptr::read_unaligned(pointer as *const u32))
-        };
-        let _ = GlobalUnlock(HGLOBAL(medium.u.hGlobal.0));
-        ReleaseStgMedium(&mut medium);
-        effect
-    }
-}
 
 #[implement(IDropTarget)]
 struct DropTarget {
@@ -674,32 +632,59 @@ struct DropTarget {
 }
 
 struct DropSession {
-    paths: Vec<PathBuf>,
+    items: DropItems,
     allowed: DROPEFFECT,
+}
+
+enum DropItems {
+    Paths(Vec<PathBuf>),
+    DeferredFiles,
 }
 
 impl DropSession {
     fn new(data: &IDataObject, allowed: DROPEFFECT) -> Option<Self> {
-        let paths = unsafe { paths_from_data_object(data) }.ok()?;
-        (!paths.is_empty()).then_some(Self {
-            paths,
+        let virtual_files = [CFSTR_FILEDESCRIPTORW, CFSTR_FILEDESCRIPTORA]
+            .into_iter()
+            .map(|name| unsafe { RegisterClipboardFormatW(name) })
+            .any(|format| supports_drop_format(data, format));
+        let file_drop = supports_drop_format(data, u32::from(CF_HDROP.0));
+        let asynchronous_file = file_drop
+            && data.cast::<IDataObjectAsyncCapability>().is_ok_and(|operation| unsafe {
+                operation.GetAsyncMode().is_ok_and(|enabled| enabled.as_bool())
+            });
+        // WebView2 can advertise CF_HDROP before it has downloaded the file.
+        // Let the destination's shell target start the asynchronous operation.
+        let items = if asynchronous_file || (virtual_files && !file_drop) {
+            DropItems::DeferredFiles
+        } else {
+            match unsafe { paths_from_data_object(data) } {
+                Ok(paths) if !paths.is_empty() => DropItems::Paths(paths),
+                _ if virtual_files || file_drop => DropItems::DeferredFiles,
+                _ => return None,
+            }
+        };
+        Some(Self {
+            items,
             allowed: DROPEFFECT(allowed.0 & FILE_DROP_EFFECTS.0),
         })
     }
 
     fn effect(&self, destination: &Path, keys: MODIFIERKEYS_FLAGS) -> DROPEFFECT {
-        if self
-            .paths
-            .iter()
-            .any(|source| contains_path(source, destination))
-        {
-            return DROPEFFECT_NONE;
-        }
         let can_copy = self.allowed.0 & DROPEFFECT_COPY.0 != 0;
-        let can_move = self.allowed.0 & DROPEFFECT_MOVE.0 != 0;
         let ctrl = keys.0 & MK_CONTROL.0 != 0;
         let shift = keys.0 & MK_SHIFT.0 != 0;
-        let same_volume = self.paths.iter().all(|source| {
+        let DropItems::Paths(paths) = &self.items else {
+            return if can_copy && !shift {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
+        };
+        if paths.iter().any(|source| contains_path(source, destination)) {
+            return DROPEFFECT_NONE;
+        }
+        let can_move = self.allowed.0 & DROPEFFECT_MOVE.0 != 0;
+        let same_volume = paths.iter().all(|source| {
             source
                 .components()
                 .next()
@@ -716,7 +701,7 @@ impl DropSession {
             _ => DROPEFFECT_NONE,
         };
         if effect == DROPEFFECT_MOVE
-            && self.paths.iter().all(|source| {
+            && paths.iter().all(|source| {
                 source.parent().is_some_and(|parent| {
                     contains_path(parent, destination) && contains_path(destination, parent)
                 })
@@ -726,6 +711,65 @@ impl DropSession {
         }
         effect
     }
+}
+
+fn supports_drop_format(data: &IDataObject, format: u32) -> bool {
+    format != 0 && unsafe {
+        data.QueryGetData(&FORMATETC {
+            cfFormat: format as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        })
+        .is_ok()
+    }
+}
+
+fn shell_folder_drop_target(destination: &Path, owner: HWND) -> windows::core::Result<IDropTarget> {
+    let path = wide_path(destination);
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(PCWSTR(path.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None)?;
+        let mut child = std::ptr::null_mut();
+        let result = SHBindToParent::<IShellFolder>(pidl, Some(&mut child))
+            .and_then(|parent| parent.GetUIObjectOf(owner, &[child as *const _], None));
+        ILFree(Some(pidl));
+        result
+    }
+}
+
+fn copy_deferred_files(
+    data: &IDataObject,
+    destination: &Path,
+    keys: MODIFIERKEYS_FLAGS,
+    point: POINTL,
+) -> Result<(), String> {
+    let target = shell_folder_drop_target(destination, hwnd()?)
+        .map_err(|err| format!("대상 폴더의 드롭 처리기를 열 수 없습니다: {err}"))?;
+    // Only offer copy so exporting mail cannot move or delete it in the source.
+    let keys = keys | MK_CONTROL;
+    let mut effect = DROPEFFECT_COPY;
+    unsafe {
+        target.DragEnter(data, keys, point, &mut effect)
+            .map_err(|err| format!("대상 폴더에서 드롭을 시작할 수 없습니다: {err}"))?;
+        if effect.0 & DROPEFFECT_COPY.0 == 0 {
+            let _ = target.DragLeave();
+            return Err("대상 폴더에서 이 항목을 복사할 수 없습니다".to_string());
+        }
+        effect = DROPEFFECT_COPY;
+        target.Drop(data, keys, point, &mut effect)
+            .map_err(|err| format!("파일을 저장할 수 없습니다: {err}"))?;
+    }
+    let transfer_started = data
+        .cast::<IDataObjectAsyncCapability>()
+        .is_ok_and(|operation| unsafe {
+            operation.InOperation().is_ok_and(|started| started.as_bool())
+        });
+    if effect.0 & DROPEFFECT_COPY.0 == 0 && !transfer_started {
+        return Err("Windows에서 파일 저장을 완료하지 않았습니다".to_string());
+    }
+    Ok(())
 }
 
 fn contains_path(parent: &Path, path: &Path) -> bool {
@@ -809,12 +853,17 @@ impl IDropTarget_Impl for DropTarget_Impl {
     ) -> windows::core::Result<()> {
         (self.notify)(DropEvent::Hover(None));
         unsafe { *effect = DROPEFFECT_NONE };
-        if let Some(session) = self.session.take()
-            && let Some(site) = self.site_at(*point)
-            && let Some(data) = data.as_ref()
-        {
-            let chosen = session.effect(&site.path, keys);
-            if chosen != DROPEFFECT_NONE {
+        let session = self.session.take();
+        let (Some(session), Some(site), Some(data)) = (session, self.site_at(*point), data.as_ref())
+        else {
+            return Ok(());
+        };
+        let chosen = session.effect(&site.path, keys);
+        if chosen == DROPEFFECT_NONE {
+            return Ok(());
+        }
+        match session.items {
+            DropItems::Paths(paths) => {
                 if chosen == DROPEFFECT_MOVE {
                     // The target moves the originals. The source must never delete them.
                     let _ =
@@ -823,9 +872,19 @@ impl IDropTarget_Impl for DropTarget_Impl {
                     unsafe { *effect = DROPEFFECT_COPY };
                 }
                 (self.notify)(DropEvent::Transfer {
-                    paths: session.paths,
+                    paths,
                     destination: site.path,
                     copy: chosen == DROPEFFECT_COPY,
+                });
+            }
+            DropItems::DeferredFiles => {
+                let result = copy_deferred_files(data, &site.path, keys, *point);
+                if result.is_ok() {
+                    unsafe { *effect = DROPEFFECT_COPY };
+                }
+                (self.notify)(DropEvent::ShellCopy {
+                    destination: site.path,
+                    result,
                 });
             }
         }
@@ -886,18 +945,21 @@ mod tests {
         let items = [file.clone(), folder.clone()];
         let data = create_data_object(&items).unwrap();
         let session = DropSession::new(&data, FILE_DROP_EFFECTS).unwrap();
-        assert_eq!(session.paths, items);
         assert_eq!(session.effect(&folder, MK_CONTROL), DROPEFFECT_NONE);
         assert_eq!(session.effect(&source, MK_SHIFT), DROPEFFECT_NONE);
         assert_eq!(session.effect(&destination, MK_CONTROL), DROPEFFECT_COPY);
         assert_eq!(session.effect(&destination, MK_SHIFT), DROPEFFECT_MOVE);
+        let DropItems::Paths(paths) = session.items else {
+            panic!("expected a file system drop");
+        };
+        assert_eq!(paths, items);
         drop(data);
         unsafe { OleUninitialize() };
 
         let copied_file = destination.join("dragged file.txt");
         let copied_folder = destination.join("dragged folder");
         file_operation::perform(&FileOperation::Copy {
-            items: session.paths.clone(),
+            items: paths.clone(),
             destination: destination.clone(),
         })
         .unwrap();
@@ -907,7 +969,7 @@ mod tests {
         std::fs::remove_dir_all(&copied_folder).unwrap();
 
         file_operation::perform(&FileOperation::Move {
-            items: session.paths,
+            items: paths,
             destination,
         })
         .unwrap();

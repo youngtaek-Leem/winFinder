@@ -86,7 +86,37 @@ pub(crate) fn open_shared(path: &Path, share_write: bool) -> io::Result<File> {
     }
     #[cfg(not(windows))]
     let _ = share_write;
-    options.open(&path)
+    let file = options.open(&path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+        };
+        let mut buffer = vec![0u16; 32768];
+        let count = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buffer,
+                FILE_NAME_NORMALIZED,
+            )
+        };
+        if count == 0 || count as usize >= buffer.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let final_path = Path::new(&String::from_utf16_lossy(&buffer[..count as usize])).to_owned();
+        if !crate::same_path(
+            &crate::display_path(&path),
+            &crate::display_path(&final_path),
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "opened file target changed",
+            ));
+        }
+    }
+    Ok(file)
 }
 
 pub(crate) fn file(
@@ -210,7 +240,7 @@ fn office_xml<R: Read + Seek>(
     Ok(text)
 }
 
-fn xml_text(
+pub(crate) fn xml_text(
     input: impl BufRead,
     output: &mut String,
     running: &dyn Fn() -> bool,

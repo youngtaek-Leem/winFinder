@@ -349,3 +349,7 @@ cargo xwin build -p winfinder-app --release --target x86_64-pc-windows-msvc
 ## 라이선스
 
 MIT. 번들 폰트 및 PDFium 라이선스는 `THIRD_PARTY_NOTICES.md`를 참고하세요.
+
+## Codex 문서·메일 질의응답 (MCP)
+
+로컬 `winfinder-mcp.exe`를 Codex에 등록하면 기존 검색 폴더의 문서·PST 메일·첨부파일을 읽기 전용으로 검색하고 출처 구간을 읽을 수 있습니다. winFinder 종료 중에는 마지막 색인을 사용합니다. [설치·사용법·접근 범위와 제한](docs/CODEX_RESEARCH.md)을 참고하세요.

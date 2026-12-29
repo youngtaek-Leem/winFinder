@@ -1,0 +1,21 @@
+[package]
+name = "winfinder-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+portable-windows = ["winfinder-ocr/native"]
+
+[[bin]]
+name = "winfinder-mcp"
+path = "src/main.rs"
+
+[dependencies]
+winfinder-core = { path = "../core" }
+winfinder-search = { path = "../search" }
+winfinder-ocr = { path = "../ocr", optional = true }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

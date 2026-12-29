@@ -124,12 +124,35 @@ impl Reader {
         roots: &[PathBuf],
         offset: usize,
     ) -> Result<Results<MailHit>> {
-        if input.trim().is_empty() || roots.is_empty() {
+        self.search_impl(input, roots, offset, false)
+    }
+    pub(crate) fn search_research(
+        &self,
+        input: &str,
+        roots: &[PathBuf],
+    ) -> Result<Results<MailHit>> {
+        self.search_impl(input, roots, 0, true)
+    }
+    fn search_impl(
+        &self,
+        input: &str,
+        roots: &[PathBuf],
+        offset: usize,
+        research: bool,
+    ) -> Result<Results<MailHit>> {
+        if (!research && input.trim().is_empty()) || roots.is_empty() {
             return Ok(Results::default());
         }
         let f = self.fields;
         let query = BooleanQuery::new(vec![
-            (Occur::Must, self.query(input)?),
+            (
+                Occur::Must,
+                if input.trim().is_empty() {
+                    Box::new(tantivy::query::AllQuery)
+                } else {
+                    self.query(input)?
+                },
+            ),
             (Occur::Must, Box::new(content::scope_query(roots, f.scope))),
         ]);
         let searcher = self.reader.searcher();
@@ -172,11 +195,11 @@ impl Reader {
         ranked.dedup_by(|left, right| left.1 == right.1);
         let total = ranked.len();
         let mut hits = Vec::new();
-        for (_, _, address) in ranked
-            .into_iter()
-            .skip(offset)
-            .take(crate::RESULT_PAGE_SIZE)
-        {
+        for (_, _, address) in ranked.into_iter().skip(offset).take(if research {
+            usize::MAX
+        } else {
+            crate::RESULT_PAGE_SIZE
+        }) {
             let doc = searcher.doc::<TantivyDocument>(address)?;
             let raw_path = doc
                 .get_first(f.path)
@@ -598,15 +621,59 @@ impl Store {
                         row.add_i64(fields.sent, sent);
                     }
                     let mut body = row.clone();
-                    content::add_text_chunks(&mut body, fields.body, &mail.body());
+                    let location = Location {
+                        path: source.path.clone(),
+                        node: Some(node),
+                        attachment: None,
+                    };
+                    let evidence = mail.evidence(&location, ocr, current)?;
+                    content::add_text_chunks(
+                        &mut body,
+                        fields.body,
+                        &crate::evidence::joined(&evidence),
+                    );
+                    if let Some(directory) =
+                        self.db.path().and_then(|path| Path::new(path).parent())
+                    {
+                        crate::evidence::cache_write(
+                            directory,
+                            &location,
+                            crate::evidence::Version {
+                                size: source.size,
+                                modified_ns: source.modified.to_string(),
+                            },
+                            evidence,
+                        );
+                    }
                     self.writer.add_document(body)?;
-                    skipped += mail.visit_attachments(ocr, current, |name, text| {
-                        let mut child = row.clone();
-                        child.add_text(fields.attachment, name);
-                        content::add_text_chunks(&mut child, fields.attachment, text);
-                        self.writer.add_document(child).map_err(io::Error::other)?;
-                        Ok(())
-                    })?;
+                    skipped +=
+                        mail.visit_attachments(ocr, current, |id, name, text, document| {
+                            if let Some(document) = document {
+                                if let Some(directory) =
+                                    self.db.path().and_then(|path| Path::new(path).parent())
+                                {
+                                    let location = Location {
+                                        path: source.path.clone(),
+                                        node: Some(node),
+                                        attachment: Some(id),
+                                    };
+                                    crate::evidence::cache_write(
+                                        directory,
+                                        &location,
+                                        crate::evidence::Version {
+                                            size: source.size,
+                                            modified_ns: source.modified.to_string(),
+                                        },
+                                        document.clone(),
+                                    );
+                                }
+                            }
+                            let mut child = row.clone();
+                            child.add_text(fields.attachment, name);
+                            content::add_text_chunks(&mut child, fields.attachment, text);
+                            self.writer.add_document(child).map_err(io::Error::other)?;
+                            Ok(())
+                        })?;
                 }
                 Err(_) => skipped += 1,
             }

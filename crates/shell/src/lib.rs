@@ -28,6 +28,10 @@ pub enum DropEvent {
         destination: PathBuf,
         copy: bool,
     },
+    ShellCopy {
+        destination: PathBuf,
+        result: Result<(), String>,
+    },
 }
 
 pub fn init() -> Result<(), String> {
@@ -67,8 +71,8 @@ pub fn set_clipboard_files(paths: &[PathBuf], cut: bool) -> Result<(), String> {
     platform::set_clipboard_files(paths, cut)
 }
 
-pub fn clipboard_files() -> Result<Option<ClipboardFiles>, String> {
-    platform::clipboard_files()
+pub fn paste_clipboard_files(destination: &std::path::Path) -> Result<bool, String> {
+    platform::paste_clipboard_files(destination)
 }
 
 pub fn clipboard_sequence() -> u32 {
@@ -105,7 +109,6 @@ pub fn status_icon(reference: &str, size: u32) -> Option<(Vec<u8>, u32, u32)> {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::ClipboardFiles;
     use std::path::{Path, PathBuf};
 
     pub fn init() -> Result<(), String> {
@@ -132,8 +135,8 @@ mod platform {
         Err("파일 클립보드는 Windows에서만 사용할 수 있습니다".to_string())
     }
 
-    pub fn clipboard_files() -> Result<Option<ClipboardFiles>, String> {
-        Ok(None)
+    pub fn paste_clipboard_files(_destination: &Path) -> Result<bool, String> {
+        Ok(false)
     }
 
     pub fn clipboard_sequence() -> u32 {

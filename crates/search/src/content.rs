@@ -1,4 +1,4 @@
-use crate::{ContentHit, Location, Ocr, Preview, Results, Source, Sources, Status, extract};
+use crate::{ContentHit, Location, Ocr, Preview, Results, Source, Sources, Status};
 use lindera::{dictionary::load_dictionary, mode::Mode, segmenter::Segmenter};
 use lindera_tantivy::tokenizer::LinderaTokenizer;
 use rusqlite::{Connection, params};
@@ -342,7 +342,16 @@ impl Store {
         ocr: &Ocr,
         current: &dyn Fn() -> bool,
     ) -> Result<usize> {
-        let text = extract::file(&source.path, ocr, current)?;
+        let location = Location::file(source.path.clone());
+        let before = crate::evidence::version(&source.path)?;
+        let document = crate::evidence::file(&source.path, ocr, current)?;
+        if crate::evidence::version(&source.path)? != before {
+            return Err(io::Error::other("source changed during extraction").into());
+        }
+        let text = crate::evidence::joined(&document);
+        if let Some(directory) = self.db.path().and_then(|path| Path::new(path).parent()) {
+            crate::evidence::cache_write(directory, &location, before, document);
+        }
         if !text.trim().is_empty() {
             let title = source
                 .path
@@ -399,10 +408,31 @@ impl Reader {
         offset: usize,
         collect_all: bool,
     ) -> Result<Results<ContentHit>> {
-        if input.trim().is_empty() || roots.is_empty() {
+        self.search_impl(input, roots, offset, collect_all, false)
+    }
+    pub(crate) fn search_research(
+        &self,
+        input: &str,
+        roots: &[PathBuf],
+    ) -> Result<Results<ContentHit>> {
+        self.search_impl(input, roots, 0, false, true)
+    }
+    fn search_impl(
+        &self,
+        input: &str,
+        roots: &[PathBuf],
+        offset: usize,
+        collect_all: bool,
+        allow_empty: bool,
+    ) -> Result<Results<ContentHit>> {
+        if (!allow_empty && input.trim().is_empty()) || roots.is_empty() {
             return Ok(Results::default());
         }
-        let query = self.query(input)?;
+        let query: Box<dyn Query> = if input.trim().is_empty() {
+            Box::new(AllQuery)
+        } else {
+            self.query(input)?
+        };
         let scope = scope_query(roots, self.fields.scope);
         let legacy_mail = RegexQuery::from_pattern(r".*\.[pP][sS][tT]", self.fields.source)?;
         let query = BooleanQuery::new(vec![
@@ -411,7 +441,20 @@ impl Reader {
             (Occur::MustNot, Box::new(legacy_mail)),
         ]);
         let searcher = self.reader.searcher();
-        let (total, docs) = if collect_all {
+        let (total, docs) = if allow_empty {
+            // A single immutable searcher pins the result generation for filter-before-limit.
+            let total = searcher.search(&query, &Count)?;
+            let docs = if total == 0 {
+                Vec::new()
+            } else {
+                searcher
+                    .search(&query, &TopDocs::with_limit(total).order_by_score())?
+                    .into_iter()
+                    .map(|(_, address)| address)
+                    .collect()
+            };
+            (total, docs)
+        } else if collect_all {
             let docs = searcher.search(&query, &DocSetCollector)?;
             let mut docs: Vec<_> = docs.into_iter().collect();
             docs.sort_unstable_by_key(|address| (address.segment_ord, address.doc_id));

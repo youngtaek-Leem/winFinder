@@ -454,7 +454,7 @@ fn automatic_preview_uses_internal_reader(path: &Path) -> bool {
         .is_some_and(|extension| {
             matches!(
                 extension.to_ascii_lowercase().as_str(),
-                "asc" | "blf" | "d" | "hex" | "bin" | "dll" | "exe" | "wav"
+                "asc" | "blf" | "d" | "eml" | "hex" | "bin" | "dll" | "exe" | "msg" | "wav"
             )
         })
 }
@@ -608,6 +608,7 @@ enum Dialog {
     NewFolder {
         parent: PathBuf,
         name: String,
+        focus: bool,
     },
     Delete {
         items: Vec<PathBuf>,
@@ -1344,6 +1345,13 @@ impl WinFinderApp {
                     };
                     self.start_file_operation(operation, message, None, None);
                 }
+                DropEvent::ShellCopy { destination, result } => match result {
+                    Ok(()) => {
+                        self.set_status("Windows에 파일 저장을 요청했습니다");
+                        self.refresh_transfer_destination(&destination);
+                    }
+                    Err(error) => self.set_status(error),
+                },
             }
         }
     }
@@ -2118,23 +2126,22 @@ impl WinFinderApp {
     }
 
     fn paste_into(&mut self, destination: PathBuf) {
-        let sequence_before = winfinder_shell::clipboard_sequence();
-        let system_clipboard = winfinder_shell::clipboard_files().ok().flatten();
-        let sequence_after = winfinder_shell::clipboard_sequence();
-        let from_system = system_clipboard.is_some();
-        let clipboard = system_clipboard.or_else(|| {
-            (sequence_after == self.clipboard_sequence)
-                .then(|| self.clipboard.clone())
-                .flatten()
-        });
-        let Some(clipboard) = clipboard else {
-            self.set_status("붙여넣을 항목이 없습니다");
-            return;
+        let fallback = !self.clipboard_system_owned
+            && winfinder_shell::clipboard_sequence() == self.clipboard_sequence;
+        let clipboard = match self.clipboard.clone().filter(|_| fallback) {
+            Some(clipboard) => clipboard,
+            None => {
+                match winfinder_shell::paste_clipboard_files(&destination) {
+                    Ok(true) => {
+                        self.set_status("Windows에 파일 붙여넣기를 요청했습니다");
+                        self.refresh_transfer_destination(&destination);
+                    }
+                    Ok(false) => self.set_status("붙여넣을 파일이 없습니다"),
+                    Err(error) => self.set_status(error),
+                }
+                return;
+            }
         };
-        if clipboard.paths.is_empty() {
-            self.set_status("붙여넣을 항목이 없습니다");
-            return;
-        }
         let (operation, message) = if clipboard.cut {
             (
                 FileOperation::Move {
@@ -2152,19 +2159,17 @@ impl WinFinderApp {
                 "복사했습니다",
             )
         };
-        let clear_clipboard = if clipboard.cut {
-            let sequence = if from_system && sequence_before == sequence_after {
-                sequence_after
-            } else {
-                0
-            };
-            let generation =
-                (self.clipboard.as_ref() == Some(&clipboard)).then_some(self.clipboard_generation);
-            Some((generation, sequence))
-        } else {
-            None
-        };
+        let clear_clipboard = clipboard.cut.then_some((Some(self.clipboard_generation), 0));
         self.start_file_operation(operation, message, None, clear_clipboard);
+    }
+
+    fn refresh_transfer_destination(&mut self, destination: &Path) {
+        for index in 0..self.preset.pane_count() {
+            let current = self.panes[index].active_tab().history.current();
+            if current.map(PathBuf::as_path) == Some(destination) {
+                self.request_load(index, destination.to_path_buf(), LoadKind::Refresh);
+            }
+        }
     }
 
     fn start_rename(&mut self) {
@@ -2196,7 +2201,11 @@ impl WinFinderApp {
 
     fn start_new_folder_at(&mut self, parent: PathBuf) {
         let name = unique_name(&parent, "새 폴더");
-        self.dialog = Some(Dialog::NewFolder { parent, name });
+        self.dialog = Some(Dialog::NewFolder {
+            parent,
+            name,
+            focus: true,
+        });
     }
 
     fn start_delete(&mut self) {
@@ -2373,7 +2382,7 @@ impl WinFinderApp {
                     None,
                 );
             }
-            Dialog::NewFolder { parent, name } => {
+            Dialog::NewFolder { parent, name, .. } => {
                 let name = name.trim();
                 if !is_valid_name(name) {
                     self.set_status("사용할 수 없는 폴더 이름입니다");
@@ -2465,11 +2474,15 @@ impl WinFinderApp {
                             confirm = true;
                         }
                     }
-                    Dialog::NewFolder { parent, name } => {
+                    Dialog::NewFolder { parent, name, focus } => {
                         ui.label(format!("{}", parent.display()));
                         let response =
                             ui.add(egui::TextEdit::singleline(name).desired_width(280.0));
-                        response.request_focus();
+                        // Repeated focus requests interrupt the active IME composition.
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
                         if ui.input(|input| input.key_pressed(Key::Enter)) {
                             confirm = true;
                         }
@@ -2956,7 +2969,10 @@ impl WinFinderApp {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 3.0;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("winFinder").strong().size(15.0));
+            ui.menu_button(RichText::new(crate::APP_TITLE).strong().size(15.0), |ui| {
+                ui.label("Contact me");
+                ui.hyperlink_to("youngtaek.leem@harman.com", "mailto:youngtaek.leem@harman.com");
+            });
             ui.add_space(3.0);
             ui.separator();
 
@@ -3221,6 +3237,15 @@ impl WinFinderApp {
     }
 
     fn update_search_folders(&mut self) {
+        // Persist the authorization boundary before updating the UI search engine.
+        // On failure restore the durable policy instead of leaving MCP with a wider scope.
+        if self.save_enabled {
+            if let Err(error) = self.build_session().save() {
+                self.search_folders = winfinder_core::Session::load().map(|s|s.search_folders).unwrap_or_default();
+                self.set_status(format!("검색 폴더 설정을 저장하지 못했습니다: {error}"));
+                return;
+            }
+        }
         self.search.set_roots(&self.search_folders);
         if let Some(target) = &self.preview.search_target {
             if !self
@@ -7808,6 +7833,89 @@ mod tests {
             app.apply_load_event(event, &ctx);
         }
         assert!(app.panes[1].active_tab().entries.iter().any(|entry| entry.path == copied));
+    }
+
+    #[test]
+    fn new_folder_dialog_preserves_korean_ime_composition() {
+        let ctx = egui::Context::default();
+        let directory = tempfile::tempdir().unwrap();
+        let mut session = winfinder_core::Session::default();
+        session.panes[0].tabs[0].history = History::new(directory.path().to_owned());
+        let mut app = WinFinderApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            session,
+            true,
+        );
+        let frame = |app: &mut WinFinderApp, events| {
+            let output = ctx.run_pass(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.handle_shortcuts(ctx);
+                    app.dialog_window(ctx);
+                },
+            );
+            let ime = output.platform_output.ime;
+            output.drop_without_applying_deltas();
+            let name = match &app.dialog {
+                Some(Dialog::NewFolder { name, .. }) => name.clone(),
+                _ => panic!("the new-folder dialog should remain open"),
+            };
+            (name, ime)
+        };
+
+        // Reopening the dialog must initialize focus again without interrupting later frames.
+        for _ in 0..2 {
+            frame(
+                &mut app,
+                vec![egui::Event::Key {
+                    key: Key::N,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                }],
+            );
+            let (_, ime) = frame(&mut app, vec![]);
+            assert!(!ime.unwrap().should_interrupt_composition);
+            for text in ["ㅎ", "하", "한"] {
+                let (name, ime) = frame(
+                    &mut app,
+                    vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text: text.into(),
+                        active_range_chars: None,
+                    })],
+                );
+                assert_eq!(name, format!("새 폴더{text}"));
+                assert!(!ime.unwrap().should_interrupt_composition);
+            }
+            let (name, ime) = frame(
+                &mut app,
+                vec![egui::Event::Ime(egui::ImeEvent::Commit("한".into()))],
+            );
+            assert_eq!(name, "새 폴더한");
+            assert!(!ime.unwrap().should_interrupt_composition);
+            // Close without creating a folder, then exercise the shortcut again.
+            ctx.run_pass(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.dialog_window(ctx),
+            )
+            .drop_without_applying_deltas();
+            assert!(app.dialog.is_none());
+            ctx.run_pass(egui::RawInput::default(), |_| {})
+                .drop_without_applying_deltas();
+        }
     }
 
     #[test]
